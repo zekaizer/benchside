@@ -16,9 +16,6 @@ Benchside is a desktop client for NanoKVM-USB that shows a test target's screen
 and sends it keyboard and mouse input, by hand or from a script. The target needs no
 software: it sees a monitor, a keyboard and a mouse.
 
-> **Status: MVP.** There are no downloads yet, so it has to be
-> [built](docs/development.md). Options and behaviour still change.
-
 ## What it does
 
 - Live video up to 1920x1080 at 60 fps, and the target's sound
