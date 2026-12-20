@@ -28,6 +28,8 @@ struct Plugs {
     known: Vec<bool>,
     /// The chip refuses new settings.
     stubborn: bool,
+    /// Nobody knows how to change the chip's settings.
+    fixed: bool,
 }
 
 #[derive(Clone, Default)]
@@ -98,7 +100,9 @@ impl Bus for Fake {
         }
         p.running += 1;
         p.end = Some(on_end);
-        p.brightness.push(settings.brightness);
+        if !p.fixed {
+            p.brightness.push(settings.brightness);
+        }
         let no_chip = || Err::<ch9329::Chip<ch9329::Ch343>, _>("none".into());
         let (keyboard, input) = input::start(no_chip, input::Link::default(), Arc::new(|| {}));
         let silent = |_: sound::Feed, _: OnEnd| Err("none".into());
@@ -115,7 +119,8 @@ impl Bus for Fake {
             parts: Arc::new([]),
             source: p.signal,
             chip: Box::new(self.clone()),
-            settings: Some(settings),
+            adjustable: !p.fixed,
+            settings: (!p.fixed).then_some(settings),
             _running: Box::new((keyboard, speaker, Running(self.clone()))),
         })
     }
@@ -545,6 +550,20 @@ fn the_picture_is_unchanged_until_somebody_changes_it() {
     b.plug(&[unit("A", 1)]);
     b.until("live A #1");
     assert_eq!(settings(), PictureSettings::UNCHANGED);
+}
+
+#[test]
+fn a_chip_that_takes_no_settings_gets_none() {
+    let kept = Kept::default();
+    let b = Bench::with(&[], Wanted::Any, kept.clone());
+    b.usb.0.lock().unwrap().fixed = true;
+    b.plug(&[unit("A", 1)]);
+    b.until("live A #1");
+    let device = b.device.handle();
+    let set = device.set_picture_settings(brightness(5)).recv();
+    assert_eq!(set, Ok(Err(NOT_ADJUSTABLE.into())));
+    assert!(b.usb.0.lock().unwrap().brightness.is_empty());
+    assert!(kept.all().is_empty());
 }
 
 #[test]

@@ -6,7 +6,7 @@ source for the code.
 Measured on 2026-12-19 on one NanoKVM-USB (345F:2131, `bcdDevice` 31.00) on
 macOS. Every statement is marked: **measured**, **standard** (the data follows
 a public standard), or **open** (a guess, or not measured yet). Code must not
-rely on what is open.
+rely on what is open. The last section is about the Pro, which nobody here has had.
 
 ## Transport
 
@@ -153,3 +153,42 @@ and V are taken from 128.
 Open: F6B7 bit 0 and F6BF bit 4 change the picture a little, F6B5 from 10 on
 weakens the sharpening. F6B1 to F6B3, F6B8 to F6BE, F600, F602 and F603 showed
 no effect or were not tried.
+
+## MJPEG
+
+The frames of the MJPEG modes are baseline JPEG in 4:2:2 with Huffman tables and
+without a JFIF header. Their levels are those of the YUY2 modes: black is Y = 16, not
+the 0 of JFIF (measured at 1920x1080 with a black picture and ten values of the
+brightness).
+
+## The Pro
+
+The NanoKVM-USB Pro, also sold as NanoKVM-USB 4K, is 345F:2133. None of this was
+measured by us. **Reported** is what others measured on a 345F:2133, which need not
+have been a NanoKVM-USB. **Analysed** comes from an analysis of the firmware that was
+given to us, and was not seen on a device.
+
+| What | How it differs | Known from |
+|---|---|---|
+| Feature reports | Three with IDs: 1 of 8 bytes, 2 of 63, 3 of 4095 | reported [1] |
+| Commands | In report 1: `wValue` 0301, 9 bytes, of which the first is the ID. The other 8 are as above | reported [1] [2] |
+| At Full Speed | One report of 8 bytes without an ID, as above | analysed |
+| E170, E184, E18C | As above; followed the source from 2560x1440 to 1920x1080 | reported [2] |
+| A source of 4K | Is told as 1920x2160, as HDMI can send two pixels a clock | reported [2] |
+| Reading | About 8 ms; the video stops meanwhile, and eight reads lost about three frames | reported [2] |
+| Video formats | Depend on the firmware: YUY2 and MJPEG, or MJPEG only | reported [3] [4] |
+| Largest modes of MJPEG | 3840x2160 at 60 Hz, 1920x1080 at 240 Hz | analysed |
+
+Open, so the program does not rely on it:
+
+- What E180 holds. The signal of a Pro is a size that is the same twice.
+- Whether F601 and F6B0 to F6C3 are the same registers. The program writes none of them
+  on a Pro, so it neither changes the picture nor switches the scaling on.
+- The numbers of the interfaces. They are found by their class.
+- The levels of the MJPEG pictures. They are taken to be those of the MS2131, see
+  above.
+
+[1]: https://github.com/cryomachine/ms2133-webhid-flasher/issues/1
+[2]: https://github.com/acupofjose/PortaCap/blob/main/docs/DECISIONS.md
+[3]: https://github.com/sipeed/NanoKVM-USB/issues/129
+[4]: https://github.com/aquasock/Tang-Build/blob/main/evidence/hdmi-capture-card.txt

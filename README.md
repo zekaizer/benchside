@@ -34,6 +34,9 @@ computer. Then:
 | Windows | `benchside.exe`, which offers to set the device up the first time | Tested with the device on Windows 10 |
 | Linux | `./benchside` | Not tested with the device; no sound, keyboard and mouse yet |
 
+The NanoKVM-USB Pro (4K) should work too, but nobody has tried it with Benchside yet,
+and its picture settings cannot be changed.
+
 While the window is active, your keys go to the target, and so does the mouse over the
 picture. Switch to another window to use your own computer. The sound is off until you
 turn it on.

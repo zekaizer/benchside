@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use device::bars::Area;
-use device::{Device, Handle, Live, Notify, State, Unit, Wanted};
+use device::{Device, Handle, Live, NOT_ADJUSTABLE, Notify, State, Unit, Wanted};
 use diag::events::Log;
 use diag::{Sample, Snapshot};
 use eframe::egui::text::LayoutJob;
@@ -328,8 +328,13 @@ impl App {
         self.dot.show(ui.ctx(), reached && self.controls.points());
     }
 
-    fn side(&mut self, ui: &mut Ui, state: &State, picture: bool) {
-        let tab = tabs(ui, &mut self.tab, picture);
+    fn side(&mut self, ui: &mut Ui, state: &State) {
+        let why_not = match state {
+            State::Live(live) if live.adjustable => None,
+            State::Live(_) => Some(NOT_ADJUSTABLE),
+            _ => Some("There is no picture"),
+        };
+        let tab = tabs(ui, &mut self.tab, why_not);
         // The tabs stay while the rest scrolls.
         ScrollArea::vertical()
             .id_salt(tab)
@@ -492,7 +497,7 @@ impl eframe::App for App {
                 .resizable(false)
                 .exact_size(PANEL_WIDTH)
                 .frame(Frame::side_top_panel(ui.style()).inner_margin(12))
-                .show(ui, |ui| self.side(ui, &state, live.is_some()));
+                .show(ui, |ui| self.side(ui, &state));
         }
         CentralPanel::default()
             .frame(Frame::NONE.fill(Palette::of(ui).background))
@@ -514,12 +519,12 @@ impl eframe::App for App {
     }
 }
 
-/// The tabs of the panel, over its whole width. Returns the one to show: without
-/// a `picture` there are no settings for it.
-fn tabs(ui: &mut Ui, chosen: &mut Tab, picture: bool) -> Tab {
-    let shown = |chosen: &Tab| match picture {
-        true => *chosen,
-        false => Tab::Diagnostics,
+/// The tabs of the panel, over its whole width. Returns the one to show.
+/// `why_not`: there are no settings for the picture.
+fn tabs(ui: &mut Ui, chosen: &mut Tab, why_not: Option<&str>) -> Tab {
+    let shown = |chosen: &Tab| match why_not {
+        None => *chosen,
+        Some(_) => Tab::Diagnostics,
     };
     let p = Palette::of(ui);
     Frame::NONE
@@ -539,10 +544,10 @@ fn tabs(ui: &mut Ui, chosen: &mut Tab, picture: bool) -> Tab {
                         .selected(on)
                         .frame_when_inactive(on)
                         .min_size(size);
-                    let there = picture || tab == Tab::Diagnostics;
+                    let there = why_not.is_none() || tab == Tab::Diagnostics;
                     let button = ui.add_enabled(there, button);
                     if button
-                        .on_disabled_hover_text("There is no picture")
+                        .on_disabled_hover_text(why_not.unwrap_or_default())
                         .clicked()
                     {
                         *chosen = tab;
@@ -694,18 +699,18 @@ mod tests {
         ctx.set_fonts(fonts::definitions());
         theme::apply(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(256.0, 100.0));
-        let frame = |events: Vec<egui::Event>, chosen: &mut Tab, picture| {
+        let frame = |events: Vec<egui::Event>, chosen: &mut Tab, why_not| {
             let input = egui::RawInput {
                 screen_rect: Some(screen),
                 events,
                 ..Default::default()
             };
             let mut shown = *chosen;
-            let mut output = ctx.run_ui(input, |ui| shown = tabs(ui, chosen, picture));
+            let mut output = ctx.run_ui(input, |ui| shown = tabs(ui, chosen, why_not));
             output.textures_delta.clear();
             shown
         };
-        let click = |x: f32, chosen: &mut Tab, picture| {
+        let click = |x: f32, chosen: &mut Tab, why_not| {
             let pos = Pos2::new(x, 14.0);
             let button = |pressed| egui::Event::PointerButton {
                 pos,
@@ -713,16 +718,16 @@ mod tests {
                 pressed,
                 modifiers: Default::default(),
             };
-            frame(vec![egui::Event::PointerMoved(pos)], chosen, picture);
-            frame(vec![button(true)], chosen, picture);
-            frame(vec![button(false)], chosen, picture)
+            frame(vec![egui::Event::PointerMoved(pos)], chosen, why_not);
+            frame(vec![button(true)], chosen, why_not);
+            frame(vec![button(false)], chosen, why_not)
         };
         let mut chosen = Tab::Picture;
-        assert_eq!(click(192.0, &mut chosen, true), Tab::Diagnostics);
-        assert_eq!(click(64.0, &mut chosen, true), Tab::Picture);
+        assert_eq!(click(192.0, &mut chosen, None), Tab::Diagnostics);
+        assert_eq!(click(64.0, &mut chosen, None), Tab::Picture);
         // It is back when there is a picture again.
-        assert_eq!(click(64.0, &mut chosen, false), Tab::Diagnostics);
-        assert_eq!(frame(vec![], &mut chosen, true), Tab::Picture);
+        assert_eq!(click(64.0, &mut chosen, Some("")), Tab::Diagnostics);
+        assert_eq!(frame(vec![], &mut chosen, None), Tab::Picture);
     }
 
     #[test]

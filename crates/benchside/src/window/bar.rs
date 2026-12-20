@@ -441,7 +441,9 @@ impl App {
             .selected(self.panel)
             .frame_when_inactive(self.panel);
         let side = ui.add(side);
-        if live.is_some() && self.device.picture_settings() != PictureSettings::UNCHANGED {
+        if live.is_some_and(|l| l.adjustable)
+            && self.device.picture_settings() != PictureSettings::UNCHANGED
+        {
             mark_changed(ui, &side);
         }
         if named(side, about, false).clicked() {

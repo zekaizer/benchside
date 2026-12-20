@@ -78,7 +78,6 @@ fn parts(unit: &Unit) -> io::Result<Vec<String>> {
     let chip = capture_chip(unit).map_err(io::Error::other)?;
     let functions = winusb::functions(&id(&chip))?
         .into_iter()
-        .filter(|(interface, _)| ms2131::FUNCTIONS.contains(interface))
         .map(|(_, function)| function);
     let adapter = serial_adapter(&unit.location).map_err(io::Error::other)?;
     Ok(functions.chain(adapter.as_ref().map(id)).collect())

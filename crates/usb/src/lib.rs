@@ -36,11 +36,12 @@ impl std::fmt::Display for Location {
     }
 }
 
-/// The attached devices `vid`:`pid`. Opens none of them.
-pub fn list(vid: u16, pid: u16) -> Result<Vec<nusb::DeviceInfo>, nusb::Error> {
+/// The attached devices with one of `ids`, which are vendor and product. Opens
+/// none of them.
+pub fn list(ids: &[(u16, u16)]) -> Result<Vec<nusb::DeviceInfo>, nusb::Error> {
     Ok(nusb::list_devices()
         .wait()?
-        .filter(|d| d.vendor_id() == vid && d.product_id() == pid)
+        .filter(|d| ids.contains(&(d.vendor_id(), d.product_id())))
         .collect())
 }
 

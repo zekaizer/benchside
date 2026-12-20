@@ -106,6 +106,9 @@ pub struct Live {
     /// [`Handle::look_at_source`], or when the picture had gone black or had come
     /// back. `None` with a picture that is not black is out of date.
     pub source: Option<Signal>,
+    /// Whether the picture settings count for this device. If not, the frames are
+    /// as the chip makes them by itself.
+    pub adjustable: bool,
     /// Increments with every started stream.
     pub generation: u64,
     counters: Arc<dyn diag::Sample + Send + Sync>,
@@ -178,8 +181,11 @@ struct Stream {
     sound: Sound,
     counters: Arc<dyn diag::Sample + Send + Sync>,
     source: Option<Signal>,
+    /// As [`Live::adjustable`]. If not, `chip` is never adjusted.
+    adjustable: bool,
     chip: Box<dyn CaptureChip>,
-    /// The settings that `chip` has; `None` after it failed to take some.
+    /// The settings that `chip` has; `None` after it failed to take some, or if
+    /// it takes none.
     settings: Option<PictureSettings>,
     _running: Box<dyn Send>,
 }
@@ -196,6 +202,9 @@ trait CaptureChip: Send {
     /// What the target sends now.
     fn signal(&mut self) -> Result<Option<Signal>, String>;
 }
+
+/// Why a device that is not [`Live::adjustable`] takes no picture settings.
+pub const NOT_ADJUSTABLE: &str = "Benchside cannot change the picture of this model yet";
 
 /// Where devices come from.
 trait Bus: Send + 'static {
@@ -305,7 +314,8 @@ impl Handle {
     }
 
     /// For this stream and all later ones. The answer comes once the frames
-    /// have them, and never without a stream: then the sender is dropped.
+    /// have them, and never without a stream: then the sender is dropped. Not
+    /// for a device that is not [`Live::adjustable`].
     pub fn set_picture_settings(&self, new: PictureSettings) -> Receiver<Result<(), String>> {
         *self.settings.lock().unwrap() = new;
         let (reply, answer) = mpsc::channel();
@@ -420,6 +430,10 @@ enum Phase {
 }
 
 impl Phase {
+    fn adjustable(&self) -> bool {
+        matches!(self, Phase::Streaming { stream, .. } if stream.adjustable)
+    }
+
     fn look_after(delay: Duration) -> Phase {
         Phase::Looking {
             next: Instant::now() + delay,
@@ -507,6 +521,12 @@ impl<B: Bus> Worker<B> {
                     tracing::warn!(target: "device", generation, error = %why, "stream ended");
                     drop(stream);
                     self.after_end(why)
+                }
+                (Ok(Event::Adjust(reply)), phase @ Phase::Streaming { .. })
+                    if !phase.adjustable() =>
+                {
+                    let _ = reply.send(Err(NOT_ADJUSTABLE.into()));
+                    phase
                 }
                 (
                     Ok(Event::Adjust(reply)),
@@ -635,6 +655,7 @@ impl<B: Bus> Worker<B> {
             input: stream.input.clone(),
             sound: stream.sound.clone(),
             source: stream.source,
+            adjustable: stream.adjustable,
             generation,
             counters: stream.counters.clone(),
             parts: stream.parts.clone(),
