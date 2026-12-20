@@ -1,11 +1,15 @@
 # Builds the programs of a release when it is published and attaches them to
-# it, with SHA256SUMS. Started by hand it only builds: the files are then in
-# the run, not in a release. docs/development.md describes a release.
+# it, with SHA256SUMS. After a push to main, or started by hand, it only builds:
+# the files are then in the run, not in a release, and named after the commit.
+# docs/development.md describes a release.
 name: release
 
 on:
   release:
     types: [published]
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**']
   workflow_dispatch:
 
 permissions:
@@ -23,16 +27,20 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: The tag is the version of the program
+      - name: The version of a release, else the commit
         id: version
         env:
           TAG: ${{ github.event.release.tag_name }}
         run: |
-          version=v$(cargo metadata --no-deps --format-version 1 --locked \
-            | jq -r '.packages[] | select(.name == "benchside") | .version')
-          if [ "$GITHUB_EVENT_NAME" = release ] && [ "$TAG" != "$version" ]; then
-            echo "::error::tag $TAG is not $version, the version in crates/benchside/Cargo.toml"
-            exit 1
+          if [ "$GITHUB_EVENT_NAME" = release ]; then
+            version=v$(cargo metadata --no-deps --format-version 1 --locked \
+              | jq -r '.packages[] | select(.name == "benchside") | .version')
+            if [ "$TAG" != "$version" ]; then
+              echo "::error::tag $TAG is not $version, the version in crates/benchside/Cargo.toml"
+              exit 1
+            fi
+          else
+            version=${GITHUB_SHA::7}
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 

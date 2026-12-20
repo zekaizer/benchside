@@ -51,7 +51,9 @@ the tag `v` and that version, such as `v0.1.0`. The workflow
 name, and `SHA256SUMS`. An archive holds the program and the licenses of what is in it. A
 tag that is not the version gets no programs.
 
-Started by hand, the workflow only builds, to see that a release would succeed.
+After a push to `main` that changes more than documents, or started by hand, the
+workflow only builds. The archives are then in the run, under Artifacts, with the
+first seven digits of the commit in place of the version.
 
 ## Documents
 
