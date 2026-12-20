@@ -1,0 +1,127 @@
+# Builds the programs of a release when it is published and attaches them to
+# it, with SHA256SUMS. Started by hand it only builds: the files are then in
+# the run, not in a release. docs/development.md describes a release.
+name: release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The tag is the version of the program
+        id: version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version=v$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "benchside") | .version')
+          if [ "$GITHUB_EVENT_NAME" = release ] && [ "$TAG" != "$version" ]; then
+            echo "::error::tag $TAG is not $version, the version in crates/benchside/Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.system }})
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: linux
+            runner: ubuntu-26.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+          - system: windows
+            runner: ubuntu-26.04
+            target: x86_64-pc-windows-gnu
+            platform: windows-x86_64
+          - system: macos
+            runner: macos-26
+            target: aarch64-apple-darwin
+            platform: macos-arm64
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install mingw-w64
+        if: matrix.system == 'windows'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-win32
+
+      - name: Build
+        run: tools/dist.sh ${{ matrix.system }}
+
+      - name: Package
+        id: package
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          VERSION: ${{ needs.version.outputs.version }}
+          # Or the tar of macOS adds files with attributes.
+          COPYFILE_DISABLE: 1
+        run: |
+          name=benchside-$VERSION-$PLATFORM
+          built=$PWD/target/programs/benchside-$PLATFORM
+          mkdir -p dist/files
+          cd dist/files
+          cp "$built-licenses.txt" LICENSES.txt
+          if [ "$PLATFORM" = windows-x86_64 ]; then
+            cp "$built.exe" benchside.exe
+            zip -X "../$name.zip" benchside.exe LICENSES.txt
+          else
+            cp "$built" benchside
+            tar -czf "../$name.tar.gz" benchside LICENSES.txt
+          fi
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: dist/benchside-*
+          if-no-files-found: error
+          compression-level: 0
+
+  attach:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Attach to the release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          sha256sum benchside-* > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$TAG" benchside-* SHA256SUMS --clobber

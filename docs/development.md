@@ -42,6 +42,17 @@ reading text are not part of Benchside and have licenses of their own.
 Rust library. It stops at a crate that brings no text and has none in
 `tools/licenses`: put the text from its repository there.
 
+## Releases
+
+Set the version in `crates/benchside/Cargo.toml` and publish a GitHub release with
+the tag `v` and that version, such as `v0.1.0`. The workflow
+[release](../.github/workflows/release.yml) then builds the programs with
+`tools/dist.sh` and attaches one archive for each system, with the version in its
+name, and `SHA256SUMS`. An archive holds the program and the licenses of what is in it. A
+tag that is not the version gets no programs.
+
+Started by hand, the workflow only builds, to see that a release would succeed.
+
 ## Documents
 
 | Document | Holds |
