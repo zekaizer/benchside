@@ -5,6 +5,7 @@ pub mod audio;
 mod conceal;
 pub mod control;
 mod descriptors;
+mod jpeg;
 mod payload;
 pub mod video;
 

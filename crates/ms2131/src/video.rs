@@ -1,5 +1,5 @@
 //! The video stream: YUY2 frames over the bulk endpoint of the chip's UVC
-//! streaming interface.
+//! streaming interface, or MJPEG ones that are decoded to YUY2.
 
 use std::cmp::Reverse;
 use std::fmt;
@@ -15,7 +15,8 @@ use nusb::transfer::{
 };
 
 use crate::descriptors::{FrameKind, StreamingFrame, parse_frames};
-use crate::payload::{Assembler, Stats};
+use crate::jpeg::{Decoding, Losses};
+use crate::payload::{Assembler, Length, Stats};
 
 const CLASS_VIDEO: u8 = 0x0E;
 const SUBCLASS_STREAMING: u8 = 0x02;
@@ -65,6 +66,8 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+type OnFrame = Box<dyn FnMut(&mut Vec<u8>) + Send>;
+
 /// A negotiated stream that does not run yet.
 pub struct Ready {
     mode: Mode,
@@ -72,6 +75,7 @@ pub struct Ready {
     interface: nusb::Interface,
     endpoint: nusb::Endpoint<Bulk, In>,
     payload: usize,
+    kind: FrameKind,
     description: String,
     /// The speed, as `nusb` names it.
     bus: String,
@@ -90,6 +94,8 @@ pub struct Counters {
     description: Arc<str>,
     bus: Arc<str>,
     stats: Arc<Mutex<Stats>>,
+    /// Only of a stream that is decoded.
+    losses: Option<Arc<Losses>>,
 }
 
 /// Claim the video interface of `device` and negotiate the `wanted` mode, or
@@ -101,12 +107,13 @@ pub fn open(device: &nusb::Device, wanted: Option<Mode>) -> Result<Ready, Error>
     let offer = offers.iter().find(|o| Some(o.mode) == wanted);
     let Offer {
         mode,
+        kind,
         format_index,
         frame_index,
         interval,
     } = *offer
         .or(offers.first())
-        .ok_or_else(|| Error::Unexpected("no YUY2 mode".into()))?;
+        .ok_or_else(|| Error::Unexpected("neither YUY2 nor MJPEG modes".into()))?;
     let interface = device
         .detach_and_claim_interface(vs.number)
         .wait()
@@ -177,8 +184,12 @@ pub fn open(device: &nusb::Device, wanted: Option<Mode>) -> Result<Ready, Error>
         )));
     }
 
+    let format = match kind {
+        FrameKind::Mjpeg => "MJPEG",
+        _ => "YUY2",
+    };
     let description = format!(
-        "{}x{} YUY2 @{:.2} fps (format {format_index}, frame {frame_index}, interval {interval}), payload {payload} B",
+        "{}x{} {format} @{:.2} fps (format {format_index}, frame {frame_index}, interval {interval}), payload {payload} B",
         mode.width, mode.height, mode.fps,
     );
     let bus = device.speed();
@@ -189,6 +200,7 @@ pub fn open(device: &nusb::Device, wanted: Option<Mode>) -> Result<Ready, Error>
         interface,
         endpoint,
         payload,
+        kind,
         description,
         bus,
     })
@@ -205,13 +217,14 @@ impl Ready {
         &self.modes
     }
 
-    /// Start streaming. Both callbacks run on the stream's own thread.
+    /// Start streaming. Both callbacks run on threads of the stream, the last
+    /// call of `on_frame` before `on_end`.
     /// `on_frame` gets every complete frame (packed YUY2) and may swap the
     /// buffer for another of the same length. `on_end` runs once, with the
     /// reason unless the stream was stopped by dropping it.
     pub fn start(
         self,
-        mut on_frame: impl FnMut(&mut Vec<u8>) + Send + 'static,
+        on_frame: impl FnMut(&mut Vec<u8>) + Send + 'static,
         on_end: impl FnOnce(Option<String>) + Send + 'static,
     ) -> Video {
         let stop = Arc::new(AtomicBool::new(false));
@@ -219,10 +232,20 @@ impl Ready {
             description: self.description.into(),
             bus: self.bus.into(),
             stats: Arc::default(),
+            losses: (self.kind == FrameKind::Mjpeg).then(Arc::default),
         };
         let (stopped, stats) = (stop.clone(), counters.stats.clone());
         let (interface, mut endpoint, payload) = (self.interface, self.endpoint, self.payload);
-        let frame_bytes = (self.mode.width * self.mode.height * 2) as usize;
+        let (width, height) = (self.mode.width as usize, self.mode.height as usize);
+        let yuy2_bytes = width * height * 2;
+        let (length, mut on_frame): (Length, OnFrame) = match counters.losses.clone() {
+            None => (Length::Exactly(yuy2_bytes), Box::new(on_frame)),
+            Some(losses) => {
+                let mut decoding = Decoding::start(width, height, losses, on_frame);
+                let feed = move |jpeg: &mut Vec<u8>| decoding.feed(jpeg);
+                (Length::UpTo(yuy2_bytes), Box::new(feed))
+            }
+        };
         let reader = thread::Builder::new()
             .name("video".into())
             .spawn(move || {
@@ -230,7 +253,7 @@ impl Ready {
                     let buffer = endpoint.allocate(payload * PAYLOADS_PER_TRANSFER);
                     endpoint.submit(buffer);
                 }
-                let mut assembler = Assembler::new(frame_bytes);
+                let mut assembler = Assembler::new(length);
                 let mut failures = 0;
                 let mut error = None;
                 while !stopped.load(Ordering::Relaxed) {
@@ -270,7 +293,7 @@ impl Ready {
                 // (UVC 1.1, 4.3.1.1.1). Fails when the device is gone.
                 let _ = interface.set_alt_setting(0).wait();
                 // Released before `on_end`, which may lead to a new open.
-                drop((endpoint, interface));
+                drop((endpoint, interface, on_frame));
                 on_end(error);
             })
             .expect("spawn the video thread");
@@ -304,7 +327,15 @@ impl diag::Sample for Counters {
         out.text("bus", &*self.bus);
         out.counter("payloads", s.payloads);
         out.counter("frames", s.frames);
-        out.counter("dropped", s.dropped);
+        let mut dropped = s.dropped;
+        if let Some(losses) = &self.losses {
+            let [unreadable, late] =
+                [&losses.unreadable, &losses.late].map(|c| c.load(Ordering::Relaxed));
+            out.counter("unreadable", unreadable);
+            out.counter("late", late);
+            dropped += unreadable + late;
+        }
+        out.counter("dropped", dropped);
         out.counter("bad_headers", s.bad_headers);
         out.counter("pts_ticks", s.pts_ticks);
         out.counter("pts_steps", s.pts_steps);
@@ -349,16 +380,42 @@ fn streaming_interface(device: &nusb::Device) -> Result<StreamingInterface, Erro
 /// A mode and how the device is asked for it.
 struct Offer {
     mode: Mode,
+    kind: FrameKind,
     format_index: u8,
     frame_index: u8,
     /// 100 ns units.
     interval: u32,
 }
 
-/// The YUY2 modes of `frames`, in the order of [`Ready::modes`].
+/// The modes of `frames`, in the order of [`Ready::modes`]. In YUY2 where it
+/// is offered, as MJPEG loses details.
 fn offers(frames: &[StreamingFrame]) -> Vec<Offer> {
-    let yuy2 = frames.iter().filter(|f| f.kind == FrameKind::Yuy2);
-    let mut offers: Vec<Offer> = yuy2
+    let mut offers = offers_in(frames, FrameKind::Yuy2);
+    for offer in offers_in(frames, FrameKind::Mjpeg) {
+        if !offers.iter().any(|o| same_mode(&o.mode, &offer.mode)) {
+            offers.push(offer);
+        }
+    }
+    offers.sort_by_key(|o| {
+        let full_hd = (o.mode.width, o.mode.height) == (1920, 1080);
+        let size = o.mode.width * o.mode.height;
+        // Up to 60 fps the fastest first, then the slowest of the others.
+        let too_fast = o.interval < SHORTEST_INTERVAL;
+        let rate = if too_fast { !o.interval } else { o.interval };
+        (Reverse(full_hd), Reverse(size), too_fast, rate)
+    });
+    offers.dedup_by_key(|o| o.mode);
+    offers
+}
+
+/// Two formats can round the interval of one rate differently.
+fn same_mode(a: &Mode, b: &Mode) -> bool {
+    (a.width, a.height) == (b.width, b.height) && (a.fps - b.fps).abs() < 0.01
+}
+
+fn offers_in(frames: &[StreamingFrame], kind: FrameKind) -> Vec<Offer> {
+    let frames = frames.iter().filter(|f| f.kind == kind);
+    frames
         .flat_map(|f| {
             let intervals = match f.intervals[..] {
                 [] => std::slice::from_ref(&f.default_interval),
@@ -370,22 +427,13 @@ fn offers(frames: &[StreamingFrame]) -> Vec<Offer> {
                     height: u32::from(f.height),
                     fps: fps(interval),
                 },
+                kind: f.kind,
                 format_index: f.format_index,
                 frame_index: f.frame_index,
                 interval,
             })
         })
-        .collect();
-    offers.sort_by_key(|o| {
-        let full_hd = (o.mode.width, o.mode.height) == (1920, 1080);
-        let size = o.mode.width * o.mode.height;
-        // Up to 60 fps the fastest first, then the slowest of the others.
-        let too_fast = o.interval < SHORTEST_INTERVAL;
-        let rate = if too_fast { !o.interval } else { o.interval };
-        (Reverse(full_hd), Reverse(size), too_fast, rate)
-    });
-    offers.dedup_by_key(|o| o.mode);
-    offers
+        .collect()
 }
 
 /// dwMaxPayloadTransferSize of a probe answer, if it is plausible.
@@ -457,10 +505,41 @@ mod tests {
         assert_eq!(modes(&f), expected);
     }
 
+    /// The modes of `frames` as `(width, interval, kind)`.
+    fn kinds(frames: &[StreamingFrame]) -> Vec<(u32, u32, FrameKind)> {
+        let offers = offers(frames).into_iter();
+        offers.map(|o| (o.mode.width, o.interval, o.kind)).collect()
+    }
+
     #[test]
-    fn only_yuy2_is_offered() {
+    fn mjpeg_is_offered_where_there_is_no_yuy2() {
+        use FrameKind::{Mjpeg, Yuy2};
+        let mjpeg = [
+            frame(Mjpeg, 1920, 1080, &[41_666, 166_666]),
+            frame(Mjpeg, 3840, 2160, &[166_666]),
+        ];
+        let all = [
+            (1920, 166_666, Mjpeg),
+            (1920, 41_666, Mjpeg),
+            (3840, 166_666, Mjpeg),
+        ];
+        assert_eq!(kinds(&mjpeg), all);
+
+        // The same rate can be rounded another way.
+        let both = [&mjpeg[..], &[frame(Yuy2, 1920, 1080, &[166_667, 333_333])]].concat();
+        let expected = [
+            (1920, 166_667, Yuy2),
+            (1920, 333_333, Yuy2),
+            (1920, 41_666, Mjpeg),
+            (3840, 166_666, Mjpeg),
+        ];
+        assert_eq!(kinds(&both), expected);
+    }
+
+    #[test]
+    fn other_formats_are_not_offered() {
         let f = [
-            frame(FrameKind::Mjpeg, 1920, 1080, &[166_666]),
+            frame(FrameKind::Other, 1920, 1080, &[166_666]),
             frame(FrameKind::Yuy2, 640, 480, &[]),
         ];
         assert_eq!(modes(&f), [(640, 480, 333_333)]);

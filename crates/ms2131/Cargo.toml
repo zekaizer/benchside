@@ -10,3 +10,4 @@ diag = { path = "../diag" }
 nusb = "0.2.9"
 tracing = "0.1"
 usb = { path = "../usb" }
+zune-jpeg = "0.5.17"

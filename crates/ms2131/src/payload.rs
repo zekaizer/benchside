@@ -31,9 +31,17 @@ pub struct Stats {
     pub sof_steps: u64,
 }
 
+/// How many bytes a complete frame has.
+#[derive(Clone, Copy, Debug)]
+pub enum Length {
+    Exactly(usize),
+    UpTo(usize),
+}
+
 pub struct Assembler {
+    length: Length,
+    /// What came of the current frame.
     frame: Vec<u8>,
-    filled: usize,
     overflow: bool,
     err: bool,
     fid: Option<u8>,
@@ -47,11 +55,10 @@ pub struct Assembler {
 }
 
 impl Assembler {
-    /// Frames of exactly `frame_bytes` bytes.
-    pub fn new(frame_bytes: usize) -> Self {
+    pub fn new(length: Length) -> Self {
         Assembler {
-            frame: vec![0; frame_bytes],
-            filled: 0,
+            length,
+            frame: Vec::new(),
             overflow: false,
             err: false,
             fid: None,
@@ -64,7 +71,7 @@ impl Assembler {
     }
 
     /// Feed one payload. `on_frame` gets each complete frame; it may swap the
-    /// buffer for another of the same length.
+    /// buffer for any other.
     pub fn feed(&mut self, payload: &[u8], on_frame: &mut impl FnMut(&mut Vec<u8>)) {
         self.stats.payloads += 1;
         let hl = payload.first().map_or(0, |&b| usize::from(b));
@@ -86,12 +93,11 @@ impl Assembler {
         self.read_clocks(info, &payload[2..hl]);
 
         let data = &payload[hl..];
-        let end = self.filled + data.len();
-        if end > self.frame.len() {
+        let (Length::Exactly(most) | Length::UpTo(most)) = self.length;
+        if self.frame.len() + data.len() > most {
             self.overflow = true;
         } else {
-            self.frame[self.filled..end].copy_from_slice(data);
-            self.filled = end;
+            self.frame.extend_from_slice(data);
         }
         if info & EOF != 0 {
             self.close(on_frame);
@@ -146,21 +152,25 @@ impl Assembler {
         }
     }
 
-    /// End the current frame: emit it if it is exactly full and unflagged.
+    /// End the current frame: emit it if it has its length and is unflagged.
     /// A frame with no data since the last close (EOF followed by a FID
     /// toggle) is not a frame.
     fn close(&mut self, on_frame: &mut impl FnMut(&mut Vec<u8>)) {
-        if self.filled == 0 && !self.overflow && !self.err {
+        if self.frame.is_empty() && !self.overflow && !self.err {
             return;
         }
         self.step_clocks();
-        if self.filled == self.frame.len() && !self.overflow && !self.err {
+        let complete = match self.length {
+            Length::Exactly(bytes) => self.frame.len() == bytes,
+            Length::UpTo(_) => !self.frame.is_empty(),
+        };
+        if complete && !self.overflow && !self.err {
             self.stats.frames += 1;
             on_frame(&mut self.frame);
         } else {
             self.stats.dropped += 1;
         }
-        self.filled = 0;
+        self.frame.clear();
         self.overflow = false;
         self.err = false;
     }
@@ -177,7 +187,7 @@ mod tests {
     }
 
     fn run(frame_bytes: usize, payloads: &[Vec<u8>]) -> (Vec<Vec<u8>>, Stats) {
-        let mut a = Assembler::new(frame_bytes);
+        let mut a = Assembler::new(Length::Exactly(frame_bytes));
         let mut out = Vec::new();
         for p in payloads {
             a.feed(p, &mut |f: &mut Vec<u8>| out.push(f.clone()));
@@ -229,12 +239,34 @@ mod tests {
     }
 
     #[test]
+    fn frames_of_any_length_end_with_their_data() {
+        let mut a = Assembler::new(Length::UpTo(4));
+        let mut out = Vec::new();
+        for p in [
+            payload(EOF, &[1, 2]),
+            payload(FID, &[3]),
+            payload(FID | EOF, &[4, 5, 6]),
+            payload(EOF, &[1, 2, 3, 4, 5]),       // long
+            payload(FID | EOF | ERR, &[1, 2, 3]), // error bit
+            payload(EOF, &[7]),
+            payload(FID | EOF, &[]), // nothing in it
+        ] {
+            // As a consumer that keeps the buffer and gives an older one.
+            a.feed(&p, &mut |f: &mut Vec<u8>| {
+                out.push(std::mem::replace(f, vec![9; 3]))
+            });
+        }
+        assert_eq!(out, [vec![1, 2], vec![3, 4, 5, 6], vec![7]]);
+        assert_eq!((a.stats.frames, a.stats.dropped), (3, 2));
+    }
+
+    #[test]
     fn a_transfer_splits_at_the_payload_size() {
         // Payload size 14: 12-byte header + 2 bytes; the last payload is short.
         let mut transfer = payload(0, &[1, 2]);
         transfer.extend(payload(0, &[3, 4]));
         transfer.extend(payload(EOF, &[5]));
-        let mut a = Assembler::new(5);
+        let mut a = Assembler::new(Length::Exactly(5));
         let mut out = Vec::new();
         a.feed_transfer(&transfer, 14, &mut |f: &mut Vec<u8>| out.push(f.clone()));
         assert_eq!(out, vec![vec![1, 2, 3, 4, 5]]);
