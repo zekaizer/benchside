@@ -5,15 +5,20 @@ use std::fmt;
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
-use nusb::MaybeFuture;
 use nusb::transfer::{ControlIn, ControlOut, ControlType, Recipient};
+use nusb::{MaybeFuture, Speed};
 
-const INTERFACE: u8 = 4;
+use crate::Model;
+
+const CLASS_HID: u8 = 0x03;
 const SET_REPORT: u8 = 0x09;
 const GET_REPORT: u8 = 0x01;
-/// A feature report (3) without a report ID.
+/// A feature report (3); its ID, if it has one, is the low byte.
 const FEATURE_REPORT: u16 = 0x0300;
+/// Without its ID.
 const REPORT_LEN: usize = 8;
+/// The report of a Pro that takes commands.
+const PRO_REPORT: u8 = 1;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
 
 const READ: u8 = 0xB5;
@@ -112,6 +117,8 @@ impl PictureSettings {
 
 #[derive(Debug)]
 pub enum Error {
+    /// The device has no HID interface.
+    Missing,
     /// The OS or another program holds the HID interface.
     Claim(nusb::Error),
     /// A request to the device failed.
@@ -123,6 +130,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Error::Missing => write!(f, "the device has no HID interface"),
             Error::Claim(e) => write!(f, "cannot take the HID interface: {e}"),
             Error::Request(name, e) => write!(f, "{name} failed: {e}"),
             Error::Answer { address, answer } => {
@@ -136,26 +144,50 @@ impl std::error::Error for Error {}
 
 /// The chip's HID interface.
 pub struct Control {
-    registers: Registers<nusb::Interface>,
+    model: Model,
+    registers: Registers<Hid>,
 }
 
 impl Control {
     /// Claims the HID interface of `device`.
     pub fn open(device: &nusb::Device) -> Result<Control, Error> {
+        let model = Model::of(device.device_descriptor().product_id());
+        let configuration = device.active_configuration().ok();
+        let mut interfaces = configuration
+            .iter()
+            .flat_map(|c| c.interface_alt_settings());
+        let number = interfaces
+            .find(|i| i.class() == CLASS_HID)
+            .ok_or(Error::Missing)?
+            .interface_number();
         let interface = device
-            .detach_and_claim_interface(INTERFACE)
+            .detach_and_claim_interface(number)
             .wait()
             .map_err(Error::Claim)?;
         Ok(Control {
-            registers: Registers(interface),
+            model,
+            registers: Registers(Hid {
+                interface,
+                number,
+                report_id: report_id(model, device.speed()),
+            }),
         })
+    }
+
+    /// Whether the registers that the other methods write are known for this
+    /// model. If not, only [`Control::signal`] may be called.
+    pub fn can_write(&self) -> bool {
+        self.model == Model::Standard
     }
 
     /// What the target sends; `None` without a signal, or while it changes.
     /// Takes about 33 ms with a signal and breaks 20 to 40 packets of a
     /// running sound stream.
     pub fn signal(&mut self) -> Result<Option<Signal>, Error> {
-        self.registers.signal()
+        match self.model {
+            Model::Standard => self.registers.signal(),
+            Model::Pro => self.registers.signal_of_pro(),
+        }
     }
 
     /// Write all of `picture`, whatever the chip has now. After an error, the
@@ -191,37 +223,65 @@ trait Reports {
     fn get(&mut self) -> Result<Vec<u8>, Error>;
 }
 
-impl Reports for nusb::Interface {
+struct Hid {
+    interface: nusb::Interface,
+    number: u8,
+    report_id: Option<u8>,
+}
+
+impl Hid {
+    fn value(&self) -> u16 {
+        FEATURE_REPORT | u16::from(self.report_id.unwrap_or(0))
+    }
+}
+
+impl Reports for Hid {
     fn set(&mut self, report: &[u8; REPORT_LEN]) -> Result<(), Error> {
-        self.control_out(
-            ControlOut {
-                control_type: ControlType::Class,
-                recipient: Recipient::Interface,
-                request: SET_REPORT,
-                value: FEATURE_REPORT,
-                index: u16::from(INTERFACE),
-                data: report,
-            },
-            CONTROL_TIMEOUT,
-        )
-        .wait()
-        .map_err(|e| Error::Request("sending a HID report", e.to_string()))
+        let request = ControlOut {
+            control_type: ControlType::Class,
+            recipient: Recipient::Interface,
+            request: SET_REPORT,
+            value: self.value(),
+            index: u16::from(self.number),
+            data: &framed(self.report_id, report),
+        };
+        let sent = self.interface.control_out(request, CONTROL_TIMEOUT).wait();
+        sent.map_err(|e| Error::Request("sending a HID report", e.to_string()))
     }
 
     fn get(&mut self) -> Result<Vec<u8>, Error> {
-        self.control_in(
-            ControlIn {
-                control_type: ControlType::Class,
-                recipient: Recipient::Interface,
-                request: GET_REPORT,
-                value: FEATURE_REPORT,
-                index: u16::from(INTERFACE),
-                length: REPORT_LEN as u16,
-            },
-            CONTROL_TIMEOUT,
-        )
-        .wait()
-        .map_err(|e| Error::Request("reading a HID report", e.to_string()))
+        let request = ControlIn {
+            control_type: ControlType::Class,
+            recipient: Recipient::Interface,
+            request: GET_REPORT,
+            value: self.value(),
+            index: u16::from(self.number),
+            length: (REPORT_LEN + usize::from(self.report_id.is_some())) as u16,
+        };
+        let answer = self.interface.control_in(request, CONTROL_TIMEOUT).wait();
+        let answer = answer.map(|a| unframed(self.report_id, a));
+        answer.map_err(|e| Error::Request("reading a HID report", e.to_string()))
+    }
+}
+
+/// `report` as it goes over USB: behind its ID if it has one.
+fn framed(id: Option<u8>, report: &[u8; REPORT_LEN]) -> Vec<u8> {
+    id.into_iter().chain(*report).collect()
+}
+
+/// The report in `answer`, without its ID. One with another ID stays as it is.
+fn unframed(id: Option<u8>, mut answer: Vec<u8>) -> Vec<u8> {
+    if id.is_some() && answer.first().copied() == id {
+        answer.remove(0);
+    }
+    answer
+}
+
+/// The ID of the report that takes commands.
+fn report_id(model: Model, speed: Option<Speed>) -> Option<u8> {
+    match (model, speed) {
+        (Model::Standard, _) | (Model::Pro, Some(Speed::Low | Speed::Full)) => None,
+        (Model::Pro, _) => Some(PRO_REPORT),
     }
 }
 
@@ -252,6 +312,23 @@ impl<R: Reports> Registers<R> {
         }
         Ok(Some(Signal {
             width: before.pixels.into(),
+            height: before.lines.into(),
+        }))
+    }
+
+    /// As [`Registers::signal`], for a Pro: what its register of the state
+    /// holds is not known. With two pixels a clock, which is how 4K at 50 and
+    /// 60 Hz can come, it counts half the width.
+    fn signal_of_pro(&mut self) -> Result<Option<Signal>, Error> {
+        let Some(before) = self.timing()? else {
+            return Ok(None);
+        };
+        if self.timing()? != Some(before) {
+            return Ok(None);
+        }
+        let halved = matches!((before.pixels, before.lines), (1920 | 2048, 2160));
+        Ok(Some(Signal {
+            width: u32::from(before.pixels) * if halved { 2 } else { 1 },
             height: before.lines.into(),
         }))
     }
@@ -562,6 +639,62 @@ mod tests {
             assert!(matches!(result, Err(Error::Request(..))), "{result:?}");
             assert_eq!(r.0.reads, failing + 1);
         }
+    }
+
+    /// What [`FakeChip`] has no register for, as the state of a Pro is not known.
+    #[test]
+    fn the_signal_of_a_pro_is_a_size_that_stays() {
+        let seen = |width, height| {
+            let mut r = chip_with_signal(width, height);
+            r.0.registers.insert(0xE180, 0x55);
+            let signal = r.signal_of_pro().unwrap();
+            assert_eq!(r.0.writes, []);
+            signal.map(|s| (s.width, s.height))
+        };
+        assert_eq!(seen(1920, 1080), Some((1920, 1080)));
+        assert_eq!(seen(2560, 1440), Some((2560, 1440)));
+        assert_eq!(seen(0, 0), None);
+        // Two pixels a clock.
+        assert_eq!(seen(1920, 2160), Some((3840, 2160)));
+        assert_eq!(seen(2048, 2160), Some((4096, 2160)));
+        assert_eq!(seen(3840, 2160), Some((3840, 2160)));
+    }
+
+    #[test]
+    fn a_size_of_a_pro_that_changes_is_none() {
+        for (read, address, value) in [(1, 0xE18C, 720), (2, 0xE184, 1280), (3, 0xE18C, 720)] {
+            let mut r = chip_with_signal(1920, 1080);
+            r.0.changes = word(address, value).map(|(a, v)| (read, a, v)).to_vec();
+            let seen = r.signal_of_pro().unwrap();
+            // Before the second reading of a register, it was the first one's.
+            let before = read == 1;
+            assert_eq!(seen.is_some(), before, "read {read}, {address:04X}");
+        }
+    }
+
+    #[test]
+    fn only_a_pro_names_its_report_and_not_at_full_speed() {
+        use Speed::{Full, High, Super, SuperPlus};
+        for speed in [Some(High), Some(Super), Some(SuperPlus), None] {
+            assert_eq!(report_id(Model::Pro, speed), Some(1), "{speed:?}");
+            assert_eq!(report_id(Model::Standard, speed), None, "{speed:?}");
+        }
+        assert_eq!(report_id(Model::Pro, Some(Full)), None);
+        assert_eq!(report_id(Model::Standard, Some(Full)), None);
+    }
+
+    #[test]
+    fn a_report_goes_behind_its_id() {
+        let report = [0xB5, 0xF0, 0x1F, 0, 0, 0, 0, 0];
+        assert_eq!(framed(None, &report), report);
+        let with_id = [0x01, 0xB5, 0xF0, 0x1F, 0, 0, 0, 0, 0];
+        assert_eq!(framed(Some(1), &report), with_id);
+        assert_eq!(unframed(Some(1), with_id.to_vec()), report);
+        assert_eq!(unframed(None, report.to_vec()), report);
+        // Another one than asked for is left to be refused.
+        let other = [&[0x02], &report[..]].concat();
+        assert_eq!(unframed(Some(1), other.clone()), other);
+        assert!(unframed(Some(1), vec![]).is_empty());
     }
 
     #[test]

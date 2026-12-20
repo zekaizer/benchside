@@ -26,12 +26,12 @@ fn unit(info: &nusb::DeviceInfo) -> Unit {
     }
 }
 
-fn list((vid, pid): (u16, u16)) -> Result<Vec<nusb::DeviceInfo>, String> {
-    usb::list(vid, pid).map_err(|e| format!("cannot list USB devices: {e}"))
+fn list(ids: &[(u16, u16)]) -> Result<Vec<nusb::DeviceInfo>, String> {
+    usb::list(ids).map_err(|e| format!("cannot list USB devices: {e}"))
 }
 
 fn capture_chips() -> Result<Vec<nusb::DeviceInfo>, String> {
-    list(ms2131::USB_ID)
+    list(&ms2131::USB_IDS)
 }
 
 pub(crate) fn units() -> Result<Vec<Unit>, String> {
@@ -50,7 +50,7 @@ pub(crate) fn serial_adapter(capture: &Location) -> Result<Option<nusb::DeviceIn
     let places = |devices: &[nusb::DeviceInfo]| -> Vec<Location> {
         devices.iter().map(Location::of).collect()
     };
-    let mut adapters = list(Ch343::USB_ID)?;
+    let mut adapters = list(&[Ch343::USB_ID])?;
     let found = usb::partner(capture, &places(&capture_chips()?), &places(&adapters));
     Ok(found.map(|i| adapters.swap_remove(i)))
 }
@@ -161,10 +161,22 @@ impl Bus for Attached {
             control::Error::Claim(cause) => refused(cause, format!("{e}{NEEDED}")),
             e => e.to_string().into(),
         })?;
+        let adjustable = chip.can_write();
         // Before the sound starts: reading breaks it.
-        let source = chip.signal().map_err(|e| e.to_string())?;
+        let source = match chip.signal() {
+            Ok(source) => source,
+            // How to read it from this model is not certain, and its picture does
+            // not need it.
+            Err(error) if !adjustable => {
+                tracing::warn!(target: "device", %error, "cannot tell what the target sends");
+                None
+            }
+            Err(e) => return Err(e.to_string().into()),
+        };
         // Before the video starts, which takes it over.
-        chip.scale_to_mode().map_err(|e| e.to_string())?;
+        if adjustable {
+            chip.scale_to_mode().map_err(|e| e.to_string())?;
+        }
         let ready = video::open(&device, mode).map_err(|e| match &e {
             video::Error::Claim(cause) => refused(cause, format!("{e}{NEEDED}")),
             e => e.to_string().into(),
@@ -181,7 +193,10 @@ impl Bus for Attached {
         );
         // Settings written earlier are lost: a new mode sets the chip's own.
         drop(picture.wait_newer(0, FIRST_FRAME));
-        let set = picture.relevel(&settings, || chip.set_picture(&settings));
+        let set = match adjustable {
+            true => picture.relevel(&settings, || chip.set_picture(&settings)),
+            false => picture.relevel(&PictureSettings::default(), || Ok(())),
+        };
         set.map_err(|e| e.to_string())?;
         let capture = wanted.location.clone();
         let (keyboard, input) = input::start(
@@ -217,8 +232,9 @@ impl Bus for Attached {
             counters: Arc::new(video.counters()),
             parts: parts(&info).into(),
             source,
+            adjustable,
             chip: Box::new(chip),
-            settings: Some(settings),
+            settings: adjustable.then_some(settings),
             _running: Box::new((keyboard, speaker, video)),
         })
     }

@@ -366,7 +366,9 @@ impl ipc::Owner for Owner {
     }
 
     fn picture(&self, change: PictureChange) -> Result<Picture, String> {
-        self.live()?;
+        if !self.live()?.adjustable {
+            return Err(device::NOT_ADJUSTABLE.into());
+        }
         let before = self.device.picture_settings();
         let new = changed(before, change);
         if new != before {
