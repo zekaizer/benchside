@@ -1,0 +1,12 @@
+[package]
+name = "ms2131"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "The MS2131 HDMI capture chip of a NanoKVM-USB: its video, sound, signal and picture settings"
+
+[dependencies]
+diag = { path = "../diag" }
+nusb = "0.2.9"
+tracing = "0.1"
+usb = { path = "../usb" }

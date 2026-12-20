@@ -1,0 +1,17 @@
+[package]
+name = "device"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "One NanoKVM-USB in use, without a UI: choosing and opening it, reconnecting, its newest picture, its sound and its input"
+
+[dependencies]
+ch9329 = { path = "../ch9329" }
+diag = { path = "../diag" }
+ms2131 = { path = "../ms2131" }
+nusb = "0.2.9"
+tracing = "0.1"
+usb = { path = "../usb" }
+
+[dev-dependencies]
+playback = { path = "../playback" }

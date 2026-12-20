@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Benchside</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7559D0"/><stop offset="1" stop-color="#593DB5"/></linearGradient>
+    <linearGradient id="target" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#CBC1F3"/><stop offset="1" stop-color="#FFFFFF"/></linearGradient>
+    <path id="pointer" d="M26 19v22l5.500-5 3.600 7.600 5-2.400-3.600-7.400 7.500-.8z" transform="translate(-.5 2.500) scale(1.200)"/>
+    <mask id="gap" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
+      <rect width="64" height="64" fill="#FFFFFF"/>
+      <use href="#pointer" fill="#000000" stroke="#000000" stroke-width="6" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#tile)"/>
+  <g mask="url(#gap)" stroke-width="4" stroke-linejoin="round">
+    <path d="M8 17L38 10V48L8 41z" fill="url(#target)" stroke="url(#target)"/>
+    <path d="M46 19L57 22.500V36.500L46 40z" fill="#B2A3E1" stroke="#B2A3E1"/>
+  </g>
+  <use href="#pointer" fill="#FFFFFF"/>
+</svg>

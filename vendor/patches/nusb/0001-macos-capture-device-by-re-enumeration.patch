@@ -1,0 +1,168 @@
+diff --git a/src/device.rs b/src/device.rs
+index cce375d..105b104 100644
+--- a/src/device.rs
++++ b/src/device.rs
+@@ -98,8 +98,9 @@ impl Device {
+     /// Detach kernel drivers and open an interface of the device and claim it for exclusive use.
+     ///
+     /// ### Platform-specific details
+-    /// This function can only detach kernel drivers on Linux. Calling on other platforms has
+-    /// the same effect as [`claim_interface`][`Device::claim_interface`].
++    /// Detaches kernel drivers on Linux. On macOS the interface is opened with
++    /// `USBInterfaceOpenSeize`, which makes its current owner close it (usually needs
++    /// root). Other platforms behave like [`claim_interface`][`Device::claim_interface`].
+     pub fn detach_and_claim_interface(
+         &self,
+         interface: u8,
+diff --git a/src/platform/macos_iokit/device.rs b/src/platform/macos_iokit/device.rs
+index 0929bcf..2b6572a 100644
+--- a/src/platform/macos_iokit/device.rs
++++ b/src/platform/macos_iokit/device.rs
+@@ -2,7 +2,7 @@ use std::{
+     collections::VecDeque,
+     ffi::c_void,
+     sync::{
+-        atomic::{AtomicU8, AtomicUsize, Ordering},
++        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+         Arc, Mutex,
+     },
+     task::{Context, Poll},
+@@ -43,8 +43,16 @@ pub(crate) struct MacDevice {
+     active_config: AtomicU8,
+     is_open_exclusive: Mutex<bool>,
+     claimed_interfaces: AtomicUsize,
++    /// Taken from the OS drivers with the capture flag; released on drop.
++    captured: AtomicBool,
+ }
+ 
++/// `kUSBReEnumerateCaptureDeviceMask`: the OS drivers let go of the device (root).
++const REENUMERATE_CAPTURE: u32 = 1 << 30;
++/// `kUSBReEnumerateReleaseDeviceMask`: give a captured device back to the OS drivers.
++const REENUMERATE_RELEASE: u32 = 1 << 29;
++const IORETURN_NOT_OPEN: IOReturn = 0xe00002cd_u32 as IOReturn;
++
+ // `get_configuration` does IO, so avoid it in the common case that:
+ //    * the device has a single configuration
+ //    * the device has at least one interface, indicating that it is configured
+@@ -128,6 +136,7 @@ impl MacDevice {
+                 active_config: AtomicU8::new(active_config),
+                 is_open_exclusive: Mutex::new(opened),
+                 claimed_interfaces: AtomicUsize::new(0),
++                captured: AtomicBool::new(false),
+             }))
+         })
+     }
+@@ -216,8 +225,35 @@ impl MacDevice {
+     pub(crate) fn claim_interface(
+         self: Arc<Self>,
+         interface_number: u8,
++    ) -> impl MaybeFuture<Output = Result<Arc<MacInterface>, Error>> {
++        self.open_interface(interface_number, false)
++    }
++
++    fn open_interface(
++        self: Arc<Self>,
++        interface_number: u8,
++        seize: bool,
+     ) -> impl MaybeFuture<Output = Result<Arc<MacInterface>, Error>> {
+         Blocking::new(move || {
++            // Capture the device from the OS drivers first (root): afterwards
++            // plain opens succeed. A device that must be open for the request is
++            // seized, then the request repeated.
++            if seize {
++                let mut exclusive = self.is_open_exclusive.lock().unwrap();
++                if !self.captured.load(Ordering::Acquire) {
++                    let mut r = self.device.re_enumerate(REENUMERATE_CAPTURE);
++                    if r == Err(IORETURN_NOT_OPEN) && self.device.open_seize().is_ok() {
++                        *exclusive = true;
++                        r = self.device.re_enumerate(REENUMERATE_CAPTURE);
++                    }
++                    if r.is_ok() {
++                        self.captured.store(true, Ordering::Release);
++                    }
++                }
++                if !*exclusive && (self.device.open().is_ok() || self.device.open_seize().is_ok()) {
++                    *exclusive = true;
++                }
++            }
+             let intf_service = self
+                 .device
+                 .create_interface_iterator()
+@@ -237,7 +273,11 @@ impl MacDevice {
+             })?;
+             let _event_registration = add_event_source(source);
+ 
+-            interface.open().map_err(|e| match e {
++            let opened = match interface.open() {
++                Err(_) if seize => interface.open_seize(),
++                r => r,
++            };
++            opened.map_err(|e| match e {
+                 io_kit_sys::ret::kIOReturnExclusiveAccess => Error::new_os(
+                     ErrorKind::Busy,
+                     "could not open interface for exclusive access",
+@@ -260,11 +300,12 @@ impl MacDevice {
+         })
+     }
+ 
++    /// Seizes the interface from its current owner (USBInterfaceOpenSeize).
+     pub(crate) fn detach_and_claim_interface(
+         self: Arc<Self>,
+         interface: u8,
+     ) -> impl MaybeFuture<Output = Result<Arc<MacInterface>, Error>> {
+-        self.claim_interface(interface)
++        self.open_interface(interface, true)
+     }
+ 
+     pub fn control_in(
+@@ -370,6 +411,11 @@ impl Drop for MacDevice {
+                 err => log::debug!("Failed to close device: {err:x}"),
+             };
+         }
++        if *self.captured.get_mut() {
++            if let Err(err) = self.device.re_enumerate(REENUMERATE_RELEASE) {
++                log::debug!("Failed to release captured device: {err:x}");
++            }
++        }
+     }
+ }
+ 
+diff --git a/src/platform/macos_iokit/iokit_usb.rs b/src/platform/macos_iokit/iokit_usb.rs
+index fc371ee..62960aa 100644
+--- a/src/platform/macos_iokit/iokit_usb.rs
++++ b/src/platform/macos_iokit/iokit_usb.rs
+@@ -121,6 +121,21 @@ impl IoKitDevice {
+         unsafe { check_iokit_return(call_iokit_function!(self.raw, USBDeviceOpen())) }
+     }
+ 
++    /// `USBDeviceReEnumerate` with `options` (e.g. the capture / release masks).
++    pub(crate) fn re_enumerate(&self, options: u32) -> Result<(), IOReturn> {
++        unsafe {
++            check_iokit_return(call_iokit_function!(
++                self.raw,
++                USBDeviceReEnumerate(options)
++            ))
++        }
++    }
++
++    /// Open, forcing the current owner to close the device. Usually requires root.
++    pub(crate) fn open_seize(&self) -> Result<(), IOReturn> {
++        unsafe { check_iokit_return(call_iokit_function!(self.raw, USBDeviceOpenSeize())) }
++    }
++
+     pub(crate) fn set_configuration(&self, configuration: u8) -> Result<(), IOReturn> {
+         unsafe {
+             check_iokit_return(call_iokit_function!(
+@@ -264,6 +279,12 @@ impl IoKitInterface {
+         }
+     }
+ 
++    /// Open, forcing the current owner (e.g. a class driver) to close it.
++    /// Usually requires root.
++    pub(crate) fn open_seize(&mut self) -> Result<(), IOReturn> {
++        unsafe { check_iokit_return(call_iokit_function!(self.raw, USBInterfaceOpenSeize())) }
++    }
++
+     pub(crate) fn open(&mut self) -> Result<(), IOReturn> {
+         unsafe { check_iokit_return(call_iokit_function!(self.raw, USBInterfaceOpen())) }
+     }

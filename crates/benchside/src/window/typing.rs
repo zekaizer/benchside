@@ -1,0 +1,259 @@
+//! Types a text on the target, one character after the other, so that it can be
+//! stopped.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use device::input::{Action, Input, Reply};
+use device::{Notify, text};
+use eframe::egui::{Align2, Key, Margin, RichText, TextEdit, Ui};
+
+use super::bar::button_width;
+use super::theme::{MENU_WIDTH, Palette};
+use crate::gate::Gate;
+
+/// How long the bar tells how it went.
+const SHOWN: Duration = Duration::from_secs(6);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum News {
+    Typing {
+        typed: usize,
+        total: usize,
+    },
+    Typed,
+    Stopped {
+        typed: usize,
+        total: usize,
+    },
+    /// Not all of it, and why.
+    Failed(String),
+}
+
+/// Shared with the thread that types.
+#[derive(Default)]
+struct Progress {
+    typed: AtomicUsize,
+    stop: AtomicBool,
+}
+
+struct Work {
+    total: usize,
+    progress: Arc<Progress>,
+    end: Receiver<News>,
+}
+
+pub struct Typing {
+    text: String,
+    /// The character that no key types.
+    refused: Option<char>,
+    work: Option<Work>,
+    last: Option<(Instant, News)>,
+    repaint: Notify,
+}
+
+impl Typing {
+    pub fn new(repaint: Notify) -> Typing {
+        Typing {
+            text: String::new(),
+            refused: None,
+            work: None,
+            last: None,
+            repaint,
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, gate: &Gate, input: &Input) {
+        let (label, about) = match self.work {
+            None => ("Type", "Types on a US keyboard layout"),
+            Some(_) => ("Stop", STOP),
+        };
+        let (field, button) = ui
+            .horizontal(|ui| {
+                let button = button_width(ui, label) + ui.spacing().item_spacing.x;
+                let field = TextEdit::singleline(&mut self.text)
+                    .hint_text("Text to type")
+                    .margin(Margin::symmetric(8, 4))
+                    .align(Align2::LEFT_CENTER)
+                    .desired_width(MENU_WIDTH - button);
+                let field = ui.add(field);
+                (field, ui.button(label).on_hover_text(about))
+            })
+            .inner;
+        if field.changed() {
+            self.refused = None;
+        }
+        let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        match self.work {
+            Some(_) if button.clicked() => self.stop(),
+            None if entered || button.clicked() => self.start(gate, input),
+            _ => {}
+        }
+        if let Some(c) = self.refused {
+            let text = format!("Nothing typed: a US keyboard has no key for {c:?}.");
+            ui.label(RichText::new(text).color(Palette::of(ui).error));
+        }
+    }
+
+    fn start(&mut self, gate: &Gate, input: &Input) {
+        let strokes = match text::strokes(&self.text) {
+            Ok(strokes) if strokes.is_empty() => return,
+            Ok(strokes) => strokes,
+            Err(c) => {
+                self.refused = Some(c);
+                return;
+            }
+        };
+        let progress = Arc::<Progress>::default();
+        let (ended, end) = mpsc::channel();
+        self.work = Some(Work {
+            total: strokes.len(),
+            progress: progress.clone(),
+            end,
+        });
+        let (gate, input, repaint) = (gate.clone(), input.clone(), self.repaint.clone());
+        thread::spawn(move || {
+            let send = |actions| {
+                let sent = gate.send(&input, actions);
+                let taken = sent.ok_or("a script controls the target")?;
+                let taken = Reply::wait(taken).map_err(|e| e.to_string());
+                repaint();
+                taken
+            };
+            let news = type_all(strokes, &progress, send);
+            let _ = ended.send(news);
+            repaint();
+        });
+    }
+
+    /// Leave out what is not typed yet.
+    pub fn stop(&self) {
+        if let Some(work) = &self.work {
+            work.progress.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// While it types, and for a few seconds after it ended.
+    pub fn news(&mut self, now: Instant) -> Option<News> {
+        if let Some(work) = &self.work {
+            match work.end.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    return Some(News::Typing {
+                        typed: work.progress.typed.load(Ordering::Relaxed),
+                        total: work.total,
+                    });
+                }
+                ended => {
+                    self.last = ended.ok().map(|news| (now, news));
+                    self.work = None;
+                }
+            }
+        }
+        let (came, news) = self.last.as_ref()?;
+        (now.duration_since(*came) < SHOWN).then(|| news.clone())
+    }
+}
+
+pub const STOP: &str = "Leave out the rest of the text";
+
+/// `send` returns once the target has got the actions. They are whole keystrokes,
+/// so nothing is held down between them.
+fn type_all(
+    strokes: Vec<Vec<Action>>,
+    progress: &Progress,
+    mut send: impl FnMut(Vec<Action>) -> Result<(), String>,
+) -> News {
+    let total = strokes.len();
+    for (typed, stroke) in strokes.into_iter().enumerate() {
+        if progress.stop.load(Ordering::Relaxed) {
+            return News::Stopped { typed, total };
+        }
+        if let Err(why) = send(stroke) {
+            // Half of a stroke may have arrived.
+            let _ = send(vec![Action::ReleaseAll]);
+            return News::Failed(why);
+        }
+        progress.typed.store(typed + 1, Ordering::Relaxed);
+    }
+    News::Typed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_text_is_typed_to_its_end() {
+        let progress = Progress::default();
+        let mut sent = Vec::new();
+        let strokes = text::strokes("abc").unwrap();
+        let news = type_all(strokes.clone(), &progress, |actions| {
+            assert_eq!(progress.typed.load(Ordering::Relaxed), sent.len());
+            sent.push(actions);
+            Ok(())
+        });
+        assert_eq!((news, sent), (News::Typed, strokes));
+    }
+
+    #[test]
+    fn a_text_that_is_stopped_leaves_out_the_rest() {
+        let progress = Progress::default();
+        let mut sent = 0;
+        let news = type_all(text::strokes("abcd").unwrap(), &progress, |_| {
+            sent += 1;
+            progress.stop.store(sent == 2, Ordering::Relaxed);
+            Ok(())
+        });
+        assert_eq!(news, News::Stopped { typed: 2, total: 4 });
+        assert_eq!(sent, 2);
+    }
+
+    #[test]
+    fn a_failure_ends_the_text_and_lets_go_of_every_key() {
+        let mut sent = Vec::new();
+        let strokes = text::strokes("abcd").unwrap();
+        let news = type_all(strokes, &Progress::default(), |actions| {
+            sent.push(actions);
+            match sent.len() {
+                2 => Err("refused".into()),
+                _ => Ok(()),
+            }
+        });
+        assert_eq!(news, News::Failed("refused".into()));
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[2], [Action::ReleaseAll]);
+    }
+
+    #[test]
+    fn how_it_went_is_told_for_a_few_seconds() {
+        let no_chip = || {
+            let none: Result<device::input::Chip<device::input::Ch343>, _> = Err("none".into());
+            none
+        };
+        let (_running, input) = device::input::start(no_chip, Default::default(), Arc::new(|| {}));
+        let (told, changed) = mpsc::channel();
+        let told = std::sync::Mutex::new(told);
+        let mut typing = Typing::new(Arc::new(move || {
+            let _ = told.lock().unwrap().send(());
+        }));
+        let now = Instant::now();
+        assert_eq!(typing.news(now), None);
+        typing.text = "ab".into();
+        typing.start(&Gate::new(Arc::new(|| {})), &input);
+        let news = loop {
+            changed
+                .recv_timeout(Duration::from_secs(5))
+                .expect("an end");
+            match typing.news(now) {
+                Some(News::Typing { .. }) => {}
+                news => break news,
+            }
+        };
+        assert!(matches!(news, Some(News::Failed(_))), "{news:?}");
+        assert!(typing.news(now + Duration::from_secs(5)).is_some());
+        assert_eq!(typing.news(now + SHOWN), None);
+    }
+}

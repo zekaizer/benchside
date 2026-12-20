@@ -1,0 +1,15 @@
+[package]
+name = "usb"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "USB devices by identity: where one sits, one open handle per device in a process, and isochronous transfers; on Windows, giving a device to WinUSB"
+
+[dependencies]
+nusb = "0.2.9"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Usb", "Win32_Foundation", "Win32_System_IO", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+io-kit-sys = "0.5"

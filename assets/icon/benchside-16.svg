@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <title>Benchside</title>
+  <rect width="16" height="16" rx="3.500" fill="#6447C2"/>
+  <path d="M1 4L10 2V12L1 10z" fill="#FFFFFF"/>
+  <path d="M12 4L15 5V9L12 10z" fill="#B2A3E1"/>
+  <path d="M8 6.500V14.500L10 12.500H14z" fill="#6447C2" stroke="#6447C2" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M8 6.500V14.500L10 12.500H14z" fill="#FFFFFF"/>
+</svg>

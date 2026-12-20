@@ -1,0 +1,30 @@
+diff --git a/src/device.rs b/src/device.rs
+index 105b104..e0ac41e 100644
+--- a/src/device.rs
++++ b/src/device.rs
+@@ -406,6 +406,25 @@ impl Interface {
+         Interface { backend }
+     }
+ 
++    /// Lab addition: the WinUSB interface handle (`WINUSB_INTERFACE_HANDLE`)
++    /// of this interface, for transfer types nusb does not implement
++    /// (isochronous). Owned by this `Interface`: valid until it is dropped;
++    /// do not free it.
++    #[cfg(target_os = "windows")]
++    pub fn winusb_handle(&self) -> *mut std::ffi::c_void {
++        self.backend.winusb_handle
++    }
++
++    /// Lab addition: the `IOUSBInterfaceInterface700 **` of this interface,
++    /// for transfer types nusb does not implement (isochronous). Owned by
++    /// this `Interface`: valid until it is dropped; do not release it. Its
++    /// async event source is already on nusb's event thread run loop, so
++    /// async completions are delivered there.
++    #[cfg(target_os = "macos")]
++    pub fn iokit_interface(&self) -> *mut *mut std::ffi::c_void {
++        self.backend.interface.raw.cast()
++    }
++
+     /// Select the alternate setting of this interface.
+     ///
+     /// An alternate setting is a mode of the interface that makes particular endpoints available

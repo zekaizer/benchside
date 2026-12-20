@@ -1,0 +1,45 @@
+diff --git a/src/device.rs b/src/device.rs
+index e0ac41e..800bd64 100644
+--- a/src/device.rs
++++ b/src/device.rs
+@@ -381,6 +381,27 @@ impl Device {
+     ) -> impl MaybeFuture<Output = Result<(), TransferError>> {
+         self.backend.clone().control_out(data, timeout)
+     }
++
++    /// Lab addition: a reference to this device that does not keep it open.
++    pub fn downgrade(&self) -> WeakDevice {
++        WeakDevice {
++            backend: Arc::downgrade(&self.backend),
++        }
++    }
++}
++
++/// Lab addition: a [`Device`] reference that does not keep the device open
++/// (see [`Device::downgrade`]).
++#[derive(Clone)]
++pub struct WeakDevice {
++    backend: std::sync::Weak<crate::platform::Device>,
++}
++
++impl WeakDevice {
++    /// The device, if any [`Device`] or [`Interface`] still keeps it open.
++    pub fn upgrade(&self) -> Option<Device> {
++        self.backend.upgrade().map(Device::wrap)
++    }
+ }
+ 
+ impl Debug for Device {
+diff --git a/src/lib.rs b/src/lib.rs
+index cd11c10..e4c2245 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -233,7 +233,7 @@ pub use enumeration::{
+ };
+ 
+ mod device;
+-pub use device::{Device, Endpoint, Interface};
++pub use device::{Device, Endpoint, Interface, WeakDevice};
+ 
+ pub mod transfer;
+ 

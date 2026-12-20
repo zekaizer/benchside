@@ -1,0 +1,11 @@
+[package]
+name = "playback"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Plays a live stereo stream on the computer's default output with a short, steady delay"
+
+[dependencies]
+cpal = "0.18.2"
+diag = { path = "../diag" }
+tracing = "0.1"

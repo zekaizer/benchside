@@ -1,0 +1,15 @@
+[package]
+name = "ocr"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Reads the text in a picture of a screen, with models that are installed beside the program"
+
+[dependencies]
+image = { version = "0.25.10", default-features = false }
+rten = { version = "0.28", default-features = false, features = ["onnx_format"] }
+rten-tensor = "0.28"
+serde_json = "1"
+
+[dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png"] }

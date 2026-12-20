@@ -1,0 +1,995 @@
+//! Keyboard and mouse of the window, forwarded to the target.
+//!
+//! Events are taken before egui sees them: egui would move the focus on Tab
+//! and turn Ctrl+C into a copy. While the window has the focus of the system,
+//! keys belong to the target wherever the pointer is, except when a text field
+//! has the focus or a menu is open, and the mouse while it is over the picture.
+//! What was pressed on the target is let go of there, wherever the pointer is
+//! by then.
+
+use std::time::{Duration, Instant};
+
+use device::input::{Action, Button, Input, POSITION_MAX};
+use eframe::egui::{
+    Areas, Context, Event, Key, MouseWheelUnit, Order, PointerButton, Popup, Pos2, RawInput, Rect,
+    Vec2, ViewportCommand, ViewportId, viewport::CursorGrab,
+};
+
+use super::keys::usage;
+use super::view::Placed;
+use crate::gate::Gate;
+
+pub const GIVE_BACK: GiveBack = GiveBack::on(cfg!(target_os = "macos"));
+/// A press so soon after the window got the focus is the click that gave it.
+const ACTIVATING: Duration = Duration::from_millis(200);
+/// Points of smooth scrolling per notch of a wheel.
+const POINTS_PER_NOTCH: f32 = 50.0;
+
+/// The keys that give the mouse back to the window in [`Mode::Relative`]. The
+/// target does not get them while it is locked.
+pub struct GiveBack {
+    keys: &'static [Key],
+    pub hint: &'static str,
+}
+
+impl GiveBack {
+    const fn on(mac: bool) -> GiveBack {
+        match mac {
+            // A MacBook has no right Ctrl, another keyboard may have one.
+            true => GiveBack {
+                keys: &[Key::AltRight, Key::ControlRight],
+                hint: "Right Option gives the mouse back",
+            },
+            false => GiveBack {
+                keys: &[Key::ControlRight],
+                hint: "Right Ctrl gives the mouse back",
+            },
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// The target's pointer follows the one over the picture.
+    #[default]
+    Absolute,
+    /// A click locks the pointer, and its motion moves the target's.
+    Relative { locked: bool },
+}
+
+pub struct Controls {
+    gate: Gate,
+    mode: Mode,
+    target: Option<Target>,
+    /// The window has the focus of the system. Without it nothing is the target's.
+    active: bool,
+    /// When it got the focus.
+    activated: Option<Instant>,
+    pointer: Option<Pos2>,
+    /// How far the pointer is across the room of the picture, 0 to 1.
+    focus: Vec2,
+    /// Usages and buttons that are down on the target because of this window.
+    keys: Vec<u8>,
+    buttons: Vec<Button>,
+    wheel: Wheel,
+    /// The part of a motion below one step.
+    rest: Vec2,
+    front: Front,
+}
+
+/// What is in front of the picture. Kept from the last frame of the main window,
+/// because egui answers for the window that it drew last.
+#[derive(Default)]
+struct Front {
+    /// A menu or a card is open: a click beside it closes it.
+    open: bool,
+    areas: Areas,
+    /// A text field has the focus.
+    typing: bool,
+}
+
+impl Front {
+    fn of(ctx: &Context) -> Front {
+        let open = Popup::is_any_open(ctx);
+        ctx.memory(|m| Front {
+            open: open || m.top_modal_layer().is_some(),
+            areas: m.areas().clone(),
+            typing: m.focused().is_some(),
+        })
+    }
+
+    fn covers(&self, at: Pos2) -> bool {
+        // No layer of the window is moved by a transformation.
+        let layer = self.areas.layer_id_at(at, &Default::default());
+        self.open || layer.is_some_and(|l| l.order != Order::Background)
+    }
+}
+
+struct Target {
+    placed: Placed,
+    /// The part of it without black bars, from 0 to 1.
+    picture: Rect,
+    /// What drives the target.
+    input: Input,
+}
+
+/// What becomes of an event.
+#[derive(Debug, Default, PartialEq)]
+struct Outcome {
+    /// For the target.
+    actions: Vec<Action>,
+    /// egui gets the event too.
+    keep: bool,
+}
+
+impl Outcome {
+    fn egui() -> Outcome {
+        Outcome {
+            actions: Vec::new(),
+            keep: true,
+        }
+    }
+
+    fn target(actions: impl Into<Vec<Action>>) -> Outcome {
+        Outcome {
+            actions: actions.into(),
+            keep: false,
+        }
+    }
+}
+
+impl Controls {
+    pub fn new(gate: Gate) -> Controls {
+        Controls {
+            gate,
+            mode: Mode::default(),
+            target: None,
+            active: false,
+            activated: None,
+            pointer: None,
+            focus: Vec2::splat(0.5),
+            keys: Vec::new(),
+            buttons: Vec::new(),
+            wheel: Wheel::default(),
+            rest: Vec2::ZERO,
+            front: Front::default(),
+        }
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub fn set_relative(&mut self, ctx: &Context, relative: bool) {
+        self.let_go(ctx);
+        self.mode = match relative {
+            true => Mode::Relative { locked: false },
+            false => Mode::Absolute,
+        };
+    }
+
+    /// The target's picture is `picture` of `placed` from now on, which counts
+    /// from 0 to 1, and is driven by `input`.
+    pub fn attach(&mut self, placed: Placed, picture: Rect, input: &Input) {
+        self.target = Some(Target {
+            placed,
+            picture,
+            input: input.clone(),
+        });
+    }
+
+    /// To be called when the main window is drawn.
+    pub fn look(&mut self, ctx: &Context) {
+        self.front = Front::of(ctx);
+    }
+
+    /// For [`Placed::rect`].
+    pub fn focus(&self) -> Vec2 {
+        self.focus
+    }
+
+    /// There is no target to control.
+    pub fn detach(&mut self, ctx: &Context) {
+        if self.target.is_some() {
+            self.let_go(ctx);
+            self.target = None;
+        }
+    }
+
+    /// End a lock of the pointer.
+    pub fn give_back(&mut self, ctx: &Context) {
+        if self.mode == (Mode::Relative { locked: true }) {
+            self.let_go(ctx);
+        }
+    }
+
+    /// Whether the mouse moves the target's pointer now.
+    fn drives(&self) -> bool {
+        self.drives_at(|at| self.front.covers(at))
+    }
+
+    /// Whether the target's pointer is where the one of this computer is.
+    pub fn points(&self) -> bool {
+        self.mode == Mode::Absolute && self.drives()
+    }
+
+    fn drives_at(&self, covered: impl Fn(Pos2) -> bool) -> bool {
+        let over = |at| {
+            let target = self.target.as_ref();
+            target.is_some_and(|t| t.is_at(at, self.focus)) && !covered(at)
+        };
+        self.active
+            && self.gate.is_open()
+            && match self.mode {
+                Mode::Absolute => self.pointer.is_some_and(over),
+                Mode::Relative { locked } => locked,
+            }
+    }
+
+    /// Release what this window pressed, and the pointer.
+    fn let_go(&mut self, ctx: &Context) {
+        let actions = self.release();
+        self.send(actions);
+        if self.mode == (Mode::Relative { locked: true }) {
+            self.unlock();
+            lock(ctx, false);
+        }
+    }
+
+    fn release(&mut self) -> Vec<Action> {
+        let keys = self
+            .keys
+            .drain(..)
+            .map(|usage| Action::Key { usage, down: false });
+        let buttons = self.buttons.drain(..).map(|button| Action::Button {
+            button,
+            down: false,
+        });
+        keys.chain(buttons).collect()
+    }
+
+    fn send(&self, actions: Vec<Action>) {
+        if let Some(target) = &self.target {
+            self.gate.send(&target.input, actions);
+        }
+    }
+
+    /// Take the target's events out of `raw`. Those of another window than the
+    /// main one are not the target's.
+    pub fn take(&mut self, ctx: &Context, raw: &mut RawInput) {
+        if raw.viewport_id != ViewportId::ROOT {
+            return;
+        }
+        if !self.gate.is_open() {
+            // Nothing is the target's, and what was is already let go of.
+            self.let_go(ctx);
+            self.active = raw.focused;
+            return;
+        }
+        let front = std::mem::take(&mut self.front);
+        let covered = |at: Pos2| front.covers(at);
+        let before = self.mode;
+        let mut events = Vec::with_capacity(raw.events.len());
+        for event in raw.events.drain(..) {
+            let outcome = self.event(&event, front.typing || front.open, covered);
+            self.send(outcome.actions);
+            if outcome.keep {
+                events.extend(clipboard(ctx, &event));
+                events.push(event);
+            }
+        }
+        raw.events = events;
+        self.front = front;
+        if self.mode != before {
+            lock(ctx, self.mode == Mode::Relative { locked: true });
+        }
+    }
+
+    /// `typing`: the keys are for a text field or a menu. `covered`: something
+    /// of the window is over the picture there.
+    fn event(&mut self, event: &Event, typing: bool, covered: impl Fn(Pos2) -> bool) -> Outcome {
+        if let Event::WindowFocused(active) = event {
+            self.active = *active;
+            self.activated = active.then(Instant::now);
+        }
+        let Some(target) = &self.target else {
+            return Outcome::egui();
+        };
+        let placed = target.placed;
+        let locked = self.mode == Mode::Relative { locked: true };
+        // First, because it moves the picture under the pointer.
+        if let Event::PointerMoved(at) | Event::PointerButton { pos: at, .. } = event
+            && !locked
+            && self.active
+            && (placed.contains(*at) && !covered(*at) || !self.buttons.is_empty())
+        {
+            self.focus = placed.focus(*at);
+        }
+        let picture = target.at(self.focus);
+        let active = self.active;
+        let over = |at: Pos2| active && placed.contains(at) && picture.contains(at) && !covered(at);
+        let scrolls = locked || self.pointer.is_some_and(over);
+        let types = locked || (active && !typing);
+        match event {
+            Event::WindowFocused(false) => {
+                self.unlock();
+                Outcome {
+                    actions: self.release(),
+                    keep: true,
+                }
+            }
+            Event::Key {
+                key,
+                physical_key,
+                pressed,
+                ..
+            } => {
+                let key = physical_key.unwrap_or(*key);
+                if locked && GIVE_BACK.keys.contains(&key) {
+                    if *pressed {
+                        return Outcome::target([]);
+                    }
+                    self.unlock();
+                    return Outcome::target(self.release());
+                }
+                self.key(key, *pressed, types)
+            }
+            Event::Text(_) | Event::Ime(_) if types => Outcome::target([]),
+            Event::PointerGone => {
+                self.pointer = None;
+                Outcome::egui()
+            }
+            Event::PointerMoved(at) => {
+                self.pointer = Some(*at);
+                match self.mode {
+                    Mode::Relative { locked: true } => Outcome::target([]),
+                    Mode::Absolute if over(*at) || !self.buttons.is_empty() => Outcome {
+                        actions: vec![place(picture, *at)],
+                        keep: true,
+                    },
+                    _ => Outcome::egui(),
+                }
+            }
+            Event::PointerButton {
+                pos,
+                button: b,
+                pressed,
+                ..
+            } => {
+                self.pointer = Some(*pos);
+                let activates = self.activated.is_some_and(|at| at.elapsed() < ACTIVATING);
+                let over = over(*pos) && !activates;
+                self.button(button(*b), *pressed, over, place(picture, *pos))
+            }
+            Event::MouseMoved(by) if locked => {
+                self.rest += *by;
+                let whole = Vec2::new(self.rest.x.trunc(), self.rest.y.trunc());
+                self.rest -= whole;
+                self.focus = placed.moved(self.focus, whole);
+                let moved = (whole != Vec2::ZERO).then_some(Action::MoveBy {
+                    dx: whole.x as i32,
+                    dy: whole.y as i32,
+                });
+                Outcome::target(Vec::from_iter(moved))
+            }
+            Event::MouseWheel { unit, delta, .. } if scrolls => {
+                let notches = self.wheel.add(*unit, delta.y);
+                let turned = (notches != 0).then_some(Action::Wheel(notches));
+                Outcome::target(Vec::from_iter(turned))
+            }
+            _ => Outcome::egui(),
+        }
+    }
+
+    /// `types`: keys pressed now are the target's.
+    fn key(&mut self, key: Key, down: bool, types: bool) -> Outcome {
+        let usage = usage(key);
+        let held = self.keys.iter().position(|k| Some(*k) == usage);
+        match (usage, held) {
+            (Some(usage), Some(i)) if !down => {
+                self.keys.remove(i);
+                Outcome::target([Action::Key { usage, down }])
+            }
+            (Some(usage), None) if down && types => {
+                self.keys.push(usage);
+                Outcome::target([Action::Key { usage, down }])
+            }
+            // A repeat, or a key the target cannot get.
+            _ if down && types => Outcome::target([]),
+            _ => Outcome::egui(),
+        }
+    }
+
+    /// `over`: the pointer is at `place` of the picture, not beside it.
+    fn button(&mut self, button: Button, down: bool, over: bool, place: Action) -> Outcome {
+        let locked = match &mut self.mode {
+            Mode::Relative { locked } => {
+                if !*locked && down && over {
+                    *locked = true;
+                    // egui sees the click too, and takes the focus from a field.
+                    return Outcome::egui();
+                }
+                *locked
+            }
+            Mode::Absolute => false,
+        };
+        let held = self.buttons.iter().position(|b| *b == button);
+        match held {
+            Some(i) if !down => drop(self.buttons.remove(i)),
+            None if down && (locked || over) => self.buttons.push(button),
+            _ if locked => return Outcome::target([]),
+            _ => return Outcome::egui(),
+        }
+        let click = Action::Button { button, down };
+        if locked {
+            return Outcome::target([click]);
+        }
+        Outcome {
+            // Where it was clicked, even if that motion was not seen.
+            actions: match self.mode {
+                Mode::Absolute => vec![place, click],
+                Mode::Relative { .. } => vec![click],
+            },
+            keep: true,
+        }
+    }
+
+    fn unlock(&mut self) {
+        if let Mode::Relative { locked } = &mut self.mode {
+            *locked = false;
+        }
+    }
+}
+
+impl Target {
+    fn at(&self, focus: Vec2) -> Rect {
+        let rect = self.placed.rect(focus);
+        Rect::from_min_size(
+            rect.min + self.picture.min.to_vec2() * rect.size(),
+            self.picture.size() * rect.size(),
+        )
+    }
+
+    fn is_at(&self, at: Pos2, focus: Vec2) -> bool {
+        self.placed.contains(at) && self.at(focus).contains(at)
+    }
+}
+
+/// `at` on the target's screen; the nearest place if it is outside `picture`.
+fn place(picture: Rect, at: Pos2) -> Action {
+    let part = (at - picture.min) / picture.size();
+    let scale = |part: f32| (part.clamp(0.0, 1.0) * f32::from(POSITION_MAX)).round() as u16;
+    Action::MoveTo {
+        x: scale(part.x),
+        y: scale(part.y),
+    }
+}
+
+fn lock(ctx: &Context, on: bool) {
+    let grab = match on {
+        false => CursorGrab::None,
+        // What winit can do: macOS only locks, Windows only confines.
+        true if cfg!(target_os = "macos") => CursorGrab::Locked,
+        true => CursorGrab::Confined,
+    };
+    ctx.send_viewport_cmd(ViewportCommand::CursorGrab(grab));
+    ctx.send_viewport_cmd(ViewportCommand::CursorVisible(!on));
+}
+
+/// The clipboard event a text field expects for a shortcut. The window gets
+/// the plain keys instead, for the target's sake.
+fn clipboard(ctx: &Context, event: &Event) -> Option<Event> {
+    let Event::Key {
+        key,
+        pressed: true,
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    match key {
+        Key::C if modifiers.command_only() => Some(Event::Copy),
+        Key::X if modifiers.command_only() => Some(Event::Cut),
+        Key::V if modifiers.command_only() => {
+            ctx.send_viewport_cmd(ViewportCommand::RequestPaste);
+            None
+        }
+        _ => None,
+    }
+}
+
+fn button(b: PointerButton) -> Button {
+    match b {
+        PointerButton::Primary => Button::Left,
+        PointerButton::Secondary => Button::Right,
+        PointerButton::Middle => Button::Middle,
+        PointerButton::Extra1 => Button::Back,
+        PointerButton::Extra2 => Button::Forward,
+    }
+}
+
+/// Turns scrolling by lines, points and pages into notches.
+#[derive(Default)]
+struct Wheel {
+    /// The part of a notch that is not sent yet.
+    rest: f32,
+}
+
+impl Wheel {
+    /// Whole notches for a scroll by `dy`; positive is up. Turning around
+    /// drops the rest.
+    fn add(&mut self, unit: MouseWheelUnit, dy: f32) -> i8 {
+        if dy * self.rest < 0.0 {
+            self.rest = 0.0;
+        }
+        self.rest += match unit {
+            MouseWheelUnit::Line => dy,
+            MouseWheelUnit::Point => dy / POINTS_PER_NOTCH,
+            MouseWheelUnit::Page => dy * 3.0,
+        };
+        let notches = self.rest.trunc().clamp(-127.0, 127.0);
+        self.rest -= notches;
+        notches as i8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::view::Size;
+    use super::*;
+    use device::input::{Ch343, Chip};
+    use eframe::egui::{
+        Id, Modifiers, MouseWheelSource, PopupCloseBehavior, TouchPhase, pos2, vec2,
+    };
+
+    const PICTURE: Rect = Rect {
+        min: pos2(100.0, 50.0),
+        max: pos2(300.0, 150.0),
+    };
+    const INSIDE: Pos2 = pos2(200.0, 100.0);
+    const OUTSIDE: Pos2 = pos2(20.0, 100.0);
+    const CENTRE: Action = Action::MoveTo { x: 2048, y: 2048 };
+
+    /// Controls over `PICTURE`; nothing covers it and no field has the focus.
+    struct Window(Controls);
+
+    impl Window {
+        fn new(mode: Mode) -> Window {
+            let no_chip = || Err::<Chip<Ch343>, String>("none".into());
+            let (_, input) =
+                device::input::start(no_chip, Default::default(), std::sync::Arc::new(|| {}));
+            let mut controls = Controls::new(Gate::new(std::sync::Arc::new(|| {})));
+            controls.mode = mode;
+            controls.active = true;
+            controls.attach(
+                Placed::new(PICTURE, PICTURE.size(), Size::Fit, 1.0),
+                Rect::from_min_size(Pos2::ZERO, Vec2::splat(1.0)),
+                &input,
+            );
+            Window(controls)
+        }
+
+        fn get(&mut self, event: Event) -> Outcome {
+            self.0.event(&event, false, |_| false)
+        }
+
+        fn actions(&mut self, events: impl IntoIterator<Item = Event>) -> Vec<Action> {
+            events
+                .into_iter()
+                .flat_map(|e| self.get(e).actions)
+                .collect()
+        }
+    }
+
+    fn key(key: Key, pressed: bool) -> Event {
+        Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn click(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn wheel(dy: f32) -> Event {
+        Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: vec2(0.0, dy),
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn pressed(usage: u8, down: bool) -> Action {
+        Action::Key { usage, down }
+    }
+
+    fn left(down: bool) -> Action {
+        Action::Button {
+            button: Button::Left,
+            down,
+        }
+    }
+
+    #[test]
+    fn the_corners_of_the_picture_are_those_of_the_target() {
+        let max = POSITION_MAX;
+        assert_eq!(place(PICTURE, PICTURE.min), Action::MoveTo { x: 0, y: 0 });
+        let corner = Action::MoveTo { x: max, y: max };
+        assert_eq!(place(PICTURE, PICTURE.max), corner);
+        assert_eq!(place(PICTURE, INSIDE), CENTRE);
+        let beside = Action::MoveTo { x: 0, y: 2048 };
+        assert_eq!(place(PICTURE, OUTSIDE), beside);
+    }
+
+    #[test]
+    fn keys_are_the_targets_wherever_the_pointer_is() {
+        for mode in [Mode::Absolute, Mode::Relative { locked: false }] {
+            for event in [
+                Event::PointerGone,
+                Event::PointerMoved(OUTSIDE),
+                Event::PointerMoved(INSIDE),
+            ] {
+                let mut w = Window::new(mode);
+                w.get(event);
+                assert_eq!(
+                    w.get(key(Key::Tab, true)),
+                    Outcome::target([pressed(0x2B, true)]),
+                    "egui does not see it"
+                );
+                assert_eq!(w.get(Event::Text("a".into())), Outcome::target([]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_without_the_focus_leaves_the_target_alone() {
+        let mut w = Window::new(Mode::Absolute);
+        w.get(Event::PointerMoved(INSIDE));
+        w.get(Event::WindowFocused(false));
+        for event in [
+            Event::PointerMoved(INSIDE),
+            click(INSIDE, true),
+            click(INSIDE, false),
+            wheel(1.0),
+            key(Key::A, true),
+        ] {
+            assert_eq!(w.get(event), Outcome::egui());
+        }
+        assert!(!w.0.points());
+        w.get(Event::WindowFocused(true));
+        assert!(w.0.points());
+        assert_eq!(w.actions([Event::PointerMoved(INSIDE)]), [CENTRE]);
+    }
+
+    #[test]
+    fn the_click_that_activates_the_window_is_not_the_targets() {
+        for mode in [Mode::Absolute, Mode::Relative { locked: false }] {
+            let mut w = Window::new(mode);
+            w.get(Event::WindowFocused(false));
+            w.get(Event::WindowFocused(true));
+            for down in [true, false] {
+                assert_eq!(w.get(click(INSIDE, down)), Outcome::egui());
+            }
+            assert_eq!(w.0.mode(), mode);
+            // A while later.
+            w.0.activated = Instant::now().checked_sub(ACTIVATING);
+            w.get(click(INSIDE, true));
+            assert!(w.0.buttons == [Button::Left] || w.0.mode() != mode);
+        }
+    }
+
+    #[test]
+    fn a_macbook_has_a_key_that_gives_the_mouse_back() {
+        let mac = GiveBack::on(true);
+        assert_eq!(mac.keys, [Key::AltRight, Key::ControlRight]);
+        assert_eq!(mac.hint, "Right Option gives the mouse back");
+        let other = GiveBack::on(false);
+        assert_eq!(other.keys, [Key::ControlRight]);
+        assert_eq!(other.hint, "Right Ctrl gives the mouse back");
+    }
+
+    #[test]
+    fn a_text_field_keeps_the_keys() {
+        let mut w = Window::new(Mode::Absolute);
+        w.get(Event::PointerMoved(INSIDE));
+        let outcome = w.0.event(&key(Key::A, true), true, |_| false);
+        assert_eq!(outcome, Outcome::egui());
+    }
+
+    #[test]
+    fn what_covers_the_picture_keeps_the_mouse() {
+        let mut w = Window::new(Mode::Absolute);
+        for event in [Event::PointerMoved(INSIDE), click(INSIDE, true), wheel(1.0)] {
+            assert_eq!(w.0.event(&event, false, |_| true), Outcome::egui());
+        }
+    }
+
+    #[test]
+    fn a_key_is_let_go_of_after_the_pointer_left() {
+        let mut w = Window::new(Mode::Absolute);
+        w.actions([Event::PointerMoved(INSIDE), key(Key::A, true)]);
+        w.get(Event::PointerMoved(OUTSIDE));
+        assert_eq!(w.actions([key(Key::A, false)]), [pressed(0x04, false)]);
+        assert_eq!(w.get(key(Key::A, false)), Outcome::egui(), "not twice");
+    }
+
+    #[test]
+    fn a_drag_that_leaves_the_picture_stays_at_its_edge() {
+        let mut w = Window::new(Mode::Absolute);
+        w.get(Event::PointerMoved(INSIDE));
+        assert_eq!(w.actions([click(INSIDE, true)]), [CENTRE, left(true)]);
+        let edge = Action::MoveTo { x: 0, y: 2048 };
+        assert_eq!(w.actions([Event::PointerMoved(OUTSIDE)]), [edge]);
+        assert_eq!(w.actions([click(OUTSIDE, false)]), [edge, left(false)]);
+        assert_eq!(w.actions([Event::PointerMoved(OUTSIDE)]), []);
+    }
+
+    #[test]
+    fn a_click_outside_is_not_the_targets() {
+        let mut w = Window::new(Mode::Absolute);
+        w.get(Event::PointerMoved(OUTSIDE));
+        for down in [true, false] {
+            assert_eq!(w.get(click(OUTSIDE, down)), Outcome::egui());
+        }
+    }
+
+    #[test]
+    fn losing_the_focus_lets_go_of_everything() {
+        let mut w = Window::new(Mode::Absolute);
+        w.actions([
+            Event::PointerMoved(INSIDE),
+            key(Key::A, true),
+            click(INSIDE, true),
+        ]);
+        let outcome = w.get(Event::WindowFocused(false));
+        assert_eq!(outcome.actions, [pressed(0x04, false), left(false)]);
+        assert!(outcome.keep);
+    }
+
+    #[test]
+    fn a_click_locks_the_pointer_and_right_ctrl_gives_it_back() {
+        let mut w = Window::new(Mode::Relative { locked: false });
+        assert_eq!(w.actions([Event::PointerMoved(INSIDE)]), []);
+        assert_eq!(w.actions([Event::MouseMoved(vec2(5.0, 5.0))]), []);
+        assert_eq!(w.actions([click(INSIDE, true), click(INSIDE, false)]), []);
+        assert_eq!(w.0.mode(), Mode::Relative { locked: true });
+        assert_eq!(
+            w.actions([click(OUTSIDE, true), click(OUTSIDE, false)]),
+            [left(true), left(false)],
+            "the hidden pointer may be anywhere"
+        );
+        w.actions([key(Key::A, true)]);
+        let give_back = Key::ControlRight;
+        assert_eq!(w.actions([key(give_back, true)]), []);
+        assert_eq!(w.actions([key(give_back, false)]), [pressed(0x04, false)]);
+        assert_eq!(w.0.mode(), Mode::Relative { locked: false });
+    }
+
+    #[test]
+    fn the_mouse_drives_the_target_over_the_picture_or_when_locked() {
+        let drives = |mode, at| {
+            let mut w = Window::new(mode);
+            w.get(Event::PointerMoved(at));
+            w.0.drives_at(|_| false)
+        };
+        assert!(drives(Mode::Absolute, INSIDE));
+        assert!(!drives(Mode::Absolute, OUTSIDE));
+        assert!(!drives(Mode::Relative { locked: false }, INSIDE));
+        assert!(drives(Mode::Relative { locked: true }, OUTSIDE));
+        let mut w = Window::new(Mode::Absolute);
+        w.get(Event::PointerMoved(INSIDE));
+        assert!(!w.0.drives_at(|_| true), "a menu is over the picture");
+        w.0.gate.close(None).unwrap();
+        assert!(!w.0.drives_at(|_| false), "a script has the target");
+    }
+
+    #[test]
+    fn the_pointer_is_the_targets_unless_it_is_locked() {
+        let points = |mode, at| {
+            let mut w = Window::new(mode);
+            w.get(Event::PointerMoved(at));
+            w.0.points()
+        };
+        assert!(points(Mode::Absolute, INSIDE));
+        assert!(!points(Mode::Absolute, OUTSIDE));
+        assert!(!points(Mode::Relative { locked: false }, INSIDE));
+        assert!(!points(Mode::Relative { locked: true }, INSIDE), "hidden");
+    }
+
+    #[test]
+    fn small_motions_add_up() {
+        let mut w = Window::new(Mode::Relative { locked: true });
+        let moves = [vec2(0.4, 0.0), vec2(0.4, -1.0), vec2(0.4, 0.0)].map(Event::MouseMoved);
+        let by = |dx, dy| Action::MoveBy { dx, dy };
+        assert_eq!(w.actions(moves), [by(0, -1), by(1, 0)]);
+    }
+
+    #[test]
+    fn scrolling_adds_up_to_notches() {
+        let mut w = Wheel::default();
+        assert_eq!(w.add(MouseWheelUnit::Line, 1.0), 1);
+        assert_eq!(w.add(MouseWheelUnit::Line, -3.0), -3);
+        assert_eq!(w.add(MouseWheelUnit::Point, 30.0), 0);
+        assert_eq!(w.add(MouseWheelUnit::Point, 30.0), 1);
+        assert_eq!(w.add(MouseWheelUnit::Page, -1.0), -3);
+        let mut w = Window::new(Mode::Absolute);
+        w.get(Event::PointerMoved(INSIDE));
+        assert_eq!(w.get(wheel(2.0)), Outcome::target([Action::Wheel(2)]));
+    }
+
+    /// A window with a menu at its top left, off `PICTURE`.
+    struct WithMenu {
+        ctx: Context,
+        w: Window,
+        open: bool,
+        /// A field of the main window has the focus.
+        typing: bool,
+    }
+
+    impl WithMenu {
+        fn new() -> WithMenu {
+            let ctx = Context::default();
+            let w = Window::new(Mode::Absolute);
+            let open = true;
+            let typing = false;
+            let mut menu = WithMenu {
+                ctx,
+                w,
+                open,
+                typing,
+            };
+            Popup::open_id(&menu.ctx, Id::unique("menu"));
+            menu.frame(ViewportId::ROOT, vec![]);
+            menu
+        }
+
+        /// As eframe draws a window. Returns how many events egui got.
+        fn frame(&mut self, viewport_id: ViewportId, events: Vec<Event>) -> usize {
+            let mut raw = RawInput {
+                viewport_id,
+                viewports: [(viewport_id, Default::default())].into_iter().collect(),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+                events,
+                ..Default::default()
+            };
+            self.w.0.take(&self.ctx, &mut raw);
+            let left = raw.events.len();
+            let mut output = self.ctx.run_ui(raw, |ui| {
+                if viewport_id != ViewportId::ROOT {
+                    return;
+                }
+                let id = Id::unique("menu");
+                let menu = Popup::new(id, ui.ctx().clone(), Pos2::ZERO, ui.layer_id());
+                menu.open_memory(None)
+                    .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| ui.label("menu"));
+                self.open = Popup::is_any_open(ui.ctx());
+                if self.typing {
+                    ui.memory_mut(|m| m.request_focus(Id::unique("field")));
+                }
+                self.w.0.look(ui.ctx());
+            });
+            output.textures_delta.clear();
+            left
+        }
+    }
+
+    #[test]
+    fn the_target_gets_nothing_while_a_menu_is_open() {
+        let mut menu = WithMenu::new();
+        let root = ViewportId::ROOT;
+        let moved = || Event::PointerMoved(INSIDE);
+        assert_eq!(menu.frame(root, vec![moved()]), 1);
+        assert!(!menu.w.0.points(), "the pointer is of this computer");
+        assert_eq!(menu.frame(root, vec![key(Key::A, true)]), 1);
+        assert_eq!(menu.frame(root, vec![key(Key::A, false)]), 1);
+        // The click that closes the menu.
+        menu.frame(root, vec![click(INSIDE, true)]);
+        assert!(menu.w.0.buttons.is_empty());
+        menu.frame(root, vec![click(INSIDE, false)]);
+        assert!(!menu.open);
+        menu.frame(root, vec![moved()]);
+        assert!(menu.w.0.points());
+        menu.frame(root, vec![click(INSIDE, true)]);
+        assert_eq!(menu.w.0.buttons, [Button::Left]);
+        assert_eq!(menu.frame(root, vec![key(Key::A, true)]), 0);
+    }
+
+    #[test]
+    fn a_menu_counts_while_another_window_is_drawn_too() {
+        let mut menu = WithMenu::new();
+        menu.frame(ViewportId::from_hash_of("another"), vec![]);
+        menu.frame(ViewportId::ROOT, vec![click(INSIDE, true)]);
+        assert!(menu.w.0.buttons.is_empty());
+    }
+
+    #[test]
+    fn a_text_field_counts_while_another_window_is_drawn_too() {
+        let mut menu = WithMenu::new();
+        let root = ViewportId::ROOT;
+        for pressed in [true, false] {
+            menu.frame(root, vec![click(INSIDE, pressed)]);
+        }
+        menu.typing = true;
+        menu.frame(root, vec![Event::PointerMoved(INSIDE)]);
+        assert!(!menu.open);
+        menu.frame(ViewportId::from_hash_of("another"), vec![]);
+        assert_eq!(menu.frame(root, vec![key(Key::A, true)]), 1);
+    }
+
+    /// The picture is four times as large as its room, which is `PICTURE`.
+    fn large(mode: Mode) -> Window {
+        let mut w = Window::new(mode);
+        let target = w.0.target.as_mut().unwrap();
+        target.placed = Placed::new(PICTURE, PICTURE.size() * 2.0, Size::Double, 1.0);
+        w
+    }
+
+    #[test]
+    fn keys_in_another_window_are_not_the_targets() {
+        let ctx = Context::default();
+        let key = Event::Key {
+            key: Key::A,
+            physical_key: Some(Key::A),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let take = |viewport_id| {
+            let mut w = Window::new(Mode::Absolute);
+            w.get(Event::PointerMoved(INSIDE));
+            let mut raw = RawInput {
+                viewport_id,
+                events: vec![key.clone()],
+                ..Default::default()
+            };
+            w.0.take(&ctx, &mut raw);
+            raw.events.len()
+        };
+        assert_eq!(take(ViewportId::ROOT), 0);
+        assert_eq!(take(ViewportId::from_hash_of("another")), 1);
+    }
+
+    #[test]
+    fn in_a_large_picture_the_pointer_reaches_every_edge() {
+        let mut w = large(Mode::Absolute);
+        let moved = |at| Event::PointerMoved(at);
+        let first = Action::MoveTo { x: 0, y: 0 };
+        let last = Action::MoveTo {
+            x: POSITION_MAX,
+            y: POSITION_MAX,
+        };
+        // At once, not only after the picture was painted anew.
+        assert_eq!(
+            w.actions([moved(PICTURE.min), moved(PICTURE.max)]),
+            [first, last]
+        );
+        assert_eq!(w.actions([moved(INSIDE)]), [CENTRE]);
+    }
+
+    #[test]
+    fn a_large_picture_does_not_take_the_pointer_beside_its_room() {
+        let mut w = large(Mode::Absolute);
+        assert!(w.actions([Event::PointerMoved(OUTSIDE)]).is_empty());
+        assert_eq!(w.0.focus(), Vec2::splat(0.5));
+    }
+
+    #[test]
+    fn a_locked_mouse_moves_a_large_picture_by_its_steps() {
+        let mut w = large(Mode::Relative { locked: true });
+        w.get(Event::MouseMoved(vec2(100.0, -50.0)));
+        assert_eq!(w.0.focus(), vec2(0.75, 0.25));
+    }
+}

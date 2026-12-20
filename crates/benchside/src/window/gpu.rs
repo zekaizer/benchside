@@ -1,0 +1,444 @@
+//! YUY2 frames on the GPU: converted to RGB once per new frame, then scaled
+//! into the window on every paint.
+
+use device::bars::Area;
+use eframe::egui_wgpu::wgpu;
+
+/// The GPU side of one stream.
+pub struct Renderer {
+    yuy2: wgpu::Texture,
+    rgb: wgpu::TextureView,
+    convert: Step,
+    scale: Step,
+    params: wgpu::Buffer,
+}
+
+/// A shader that fills its target, with what it reads.
+struct Step {
+    pipeline: wgpu::RenderPipeline,
+    bindings: wgpu::BindGroup,
+}
+
+/// Writes rows of packed YUY2 frames into a [`Renderer`]'s texture, from any
+/// thread.
+pub struct Uploader(wgpu::Texture);
+
+/// As in `scale.wgsl`: left and top, width and height of what shows, the first
+/// and the last pixel to use, whether to repeat pixels, padding.
+type Params = [f32; 10];
+
+pub const RGB: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+impl Renderer {
+    /// For frames of `width` x `height`; draws into passes of format `target`.
+    pub fn new(
+        device: &wgpu::Device,
+        target: wgpu::TextureFormat,
+        (width, height): (u32, u32),
+    ) -> Renderer {
+        use wgpu::TextureUsages as Usage;
+        let texture = |label, width, format, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: usage | Usage::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        };
+        let yuy2 = texture(
+            "yuy2",
+            width / 2,
+            wgpu::TextureFormat::Rgba8Uint,
+            Usage::COPY_DST,
+        );
+        let rgb =
+            texture("rgb", width, RGB, Usage::RENDER_ATTACHMENT).create_view(&Default::default());
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scale"),
+            size: size_of::<Params>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let yuy2_view = yuy2.create_view(&Default::default());
+        let convert = Step::new(
+            device,
+            "convert",
+            include_str!("convert.wgsl"),
+            "to_rgb",
+            RGB,
+            &[wgpu::BindingResource::TextureView(&yuy2_view)],
+        );
+        let scale = Step::new(
+            device,
+            "scale",
+            include_str!("scale.wgsl"),
+            "resample",
+            target,
+            &[
+                wgpu::BindingResource::TextureView(&rgb),
+                params.as_entire_binding(),
+            ],
+        );
+        Renderer {
+            yuy2,
+            rgb,
+            convert,
+            scale,
+            params,
+        }
+    }
+
+    pub fn uploader(&self) -> Uploader {
+        Uploader(self.yuy2.clone())
+    }
+
+    /// Convert the uploaded frame to RGB.
+    pub fn convert(&self, encoder: &mut wgpu::CommandEncoder) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("convert"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.rgb,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        self.convert.draw(&mut pass);
+    }
+
+    /// What [`Renderer::draw`] shows: `visible` in pixels of the frame (left,
+    /// top, width, height), filtered with pixels of `area` only. `repeat`: not
+    /// filtered.
+    pub fn show(&self, queue: &wgpu::Queue, area: Area, visible: [f32; 4], repeat: bool) {
+        let [x, y, w, h] = [area.x, area.y, area.width, area.height].map(|v| v as f32);
+        let [left, top, width, height] = visible;
+        let params: Params = [
+            left,
+            top,
+            width,
+            height,
+            x,
+            y,
+            x + w - 1.0,
+            y + h - 1.0,
+            f32::from(repeat),
+            0.0,
+        ];
+        queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&params));
+    }
+
+    /// Draw into the viewport of `pass`.
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        self.scale.draw(pass);
+    }
+}
+
+impl Uploader {
+    pub fn height(&self) -> u32 {
+        self.0.height()
+    }
+
+    /// Write rows `first..first + rows` of `frame` in one go, so a submit
+    /// sees all of them or none.
+    pub fn upload(&self, queue: &wgpu::Queue, frame: &[u8], first: u32, rows: u32) {
+        let row = self.0.width() * 4;
+        let bytes = (first * row) as usize..((first + rows) * row) as usize;
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.0,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: first,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &frame[bytes],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: self.0.width(),
+                height: rows,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+}
+
+impl Step {
+    /// `source` has the vertex shader `corner` and the fragment shader
+    /// `fragment`; `resources` are its bindings from 0 on.
+    fn new(
+        device: &wgpu::Device,
+        label: &str,
+        source: &str,
+        fragment: &str,
+        format: wgpu::TextureFormat,
+        resources: &[wgpu::BindingResource],
+    ) -> Step {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("corner"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some(fragment),
+                compilation_options: Default::default(),
+                targets: &[Some(format.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let entries: Vec<_> = (0..)
+            .zip(resources)
+            .map(|(binding, r)| wgpu::BindGroupEntry {
+                binding,
+                resource: r.clone(),
+            })
+            .collect();
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &entries,
+        });
+        Step { pipeline, bindings }
+    }
+
+    fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bindings, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub fn device() -> (wgpu::Device, wgpu::Queue) {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
+            .expect("a GPU or a software Vulkan driver");
+        pollster::block_on(adapter.request_device(&Default::default())).unwrap()
+    }
+
+    /// Upload `frame`, show `area` of it at `out` pixels, read RGBA back.
+    fn render(frame: &[u8], size: (u32, u32), area: Area, out: (u32, u32)) -> Vec<[u8; 4]> {
+        let all = [area.x, area.y, area.width, area.height].map(|v| v as f32);
+        render_part(frame, size, area, all, false, out)
+    }
+
+    fn render_part(
+        frame: &[u8],
+        size: (u32, u32),
+        area: Area,
+        visible: [f32; 4],
+        repeat: bool,
+        out: (u32, u32),
+    ) -> Vec<[u8; 4]> {
+        let (device, queue) = device();
+        let r = Renderer::new(&device, RGB, size);
+        r.uploader().upload(&queue, frame, 0, size.1);
+        r.show(&queue, area, visible, repeat);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        r.convert(&mut encoder);
+        read(&device, &queue, encoder, out, |pass| r.draw(pass))
+    }
+
+    /// Submit `encoder` with a pass that `draw` fills, and read its RGBA back.
+    pub fn read(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mut encoder: wgpu::CommandEncoder,
+        out: (u32, u32),
+        draw: impl FnOnce(&mut wgpu::RenderPass<'static>),
+    ) -> Vec<[u8; 4]> {
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: out.0,
+                height: out.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: RGB,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let row = (out.0 * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(row * out.1),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        {
+            let view = target.create_view(&Default::default());
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Default::default(),
+                })],
+                ..Default::default()
+            });
+            draw(&mut pass.forget_lifetime());
+        }
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: None,
+                },
+            },
+            target.size(),
+        );
+        queue.submit([encoder.finish()]);
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("the copy finishes");
+        let bytes = buffer.slice(..).get_mapped_range().unwrap();
+        (0..out.1)
+            .flat_map(|y| {
+                let start = (y * row) as usize;
+                bytes[start..start + (out.0 * 4) as usize]
+                    .as_chunks::<4>()
+                    .0
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    fn whole(width: u32, height: u32) -> Area {
+        Area {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    #[track_caller]
+    fn near(got: [u8; 4], want: [u8; 3]) {
+        let off = (0..3).map(|i| got[i].abs_diff(want[i])).max().unwrap();
+        assert!(off <= 2, "{got:?} is not {want:?}");
+    }
+
+    #[test]
+    fn colour_bars_come_out_in_their_colours() {
+        // 75 % and 100 % bars as BT.601 defines them: Y, Cb, Cr -> RGB.
+        let bars: [([u8; 3], [u8; 3]); 6] = [
+            ([235, 128, 128], [255, 255, 255]),
+            ([16, 128, 128], [0, 0, 0]),
+            ([81, 90, 240], [255, 0, 0]),
+            ([145, 54, 34], [0, 255, 0]),
+            ([41, 240, 110], [0, 0, 255]),
+            ([126, 128, 128], [128, 128, 128]),
+        ];
+        let (w, h) = (bars.len() as u32 * 2, 2);
+        let row: Vec<u8> = bars
+            .iter()
+            .flat_map(|([y, cb, cr], _)| [*y, *cb, *y, *cr])
+            .collect();
+        let out = render(&row.repeat(h as usize), (w, h), whole(w, h), (w, h));
+        for (i, (_, rgb)) in bars.iter().enumerate() {
+            near(out[i * 2], *rgb);
+            near(out[i * 2 + 1], *rgb);
+        }
+    }
+
+    /// Grey frame whose pixel at x, y has luma 16 + x + 16 y.
+    fn ramp(w: u32, h: u32) -> Vec<u8> {
+        (0..h)
+            .flat_map(|y| (0..w).flat_map(move |x| [(16 + x + 16 * y) as u8, 128]))
+            .collect()
+    }
+
+    fn grey(luma: u32) -> [u8; 3] {
+        [((luma - 16) as f32 * 255.0 / 219.0).round() as u8; 3]
+    }
+
+    #[test]
+    fn at_native_size_every_pixel_stays_where_it_was() {
+        let out = render(&ramp(8, 4), (8, 4), whole(8, 4), (8, 4));
+        for y in 0..4 {
+            for x in 0..8 {
+                near(out[(y * 8 + x) as usize], grey(16 + x + 16 * y));
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_pixels_do_not_blend() {
+        let all = [0.0, 0.0, 8.0, 4.0];
+        let out = render_part(&ramp(8, 4), (8, 4), whole(8, 4), all, true, (16, 8));
+        for y in 0..8 {
+            for x in 0..16 {
+                near(out[(y * 16 + x) as usize], grey(16 + x / 2 + 16 * (y / 2)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_visible_part_looks_as_it_does_in_the_whole() {
+        let full = render(&ramp(8, 4), (8, 4), whole(8, 4), (24, 12));
+        let visible = [2.0, 1.0, 4.0, 2.0];
+        let part = render_part(&ramp(8, 4), (8, 4), whole(8, 4), visible, false, (12, 6));
+        for y in 0..6 {
+            for x in 0..12 {
+                let [r, g, b, _] = full[(y + 3) * 24 + x + 6];
+                near(part[y * 12 + x], [r, g, b]);
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_shown_area_is_drawn() {
+        let area = Area {
+            x: 2,
+            y: 1,
+            width: 4,
+            height: 2,
+        };
+        let out = render(&ramp(8, 4), (8, 4), area, (4, 2));
+        near(out[0], grey(16 + 2 + 16));
+        near(out[7], grey(16 + 5 + 32));
+    }
+}

@@ -1,0 +1,54 @@
+# Development
+
+Build with `cargo build --release`, which makes `target/release/benchside`, and test
+with `cargo test --workspace`. The tests need a GPU or a software Vulkan driver. On
+Linux the build needs the ALSA headers (`libasound2-dev`).
+
+On Linux the program needs glibc 2.35 (Ubuntu 22.04) or newer and ALSA, and for the
+window the libraries of a desktop.
+
+`tools/dist.sh linux`, `windows` or `macos` builds the program to give to others
+in `target/programs`: without debug information and without paths of the
+computer that built it. It stops if the program needs a library that a system
+may not have. The script says what each needs. The licenses of what is in the program
+go beside it, in a file whose name ends in `-licenses.txt`: give both to others.
+
+To check a device without a window, run `cargo run --release -p device
+--example watch -- 10`. The example `input` moves the target's pointer and
+presses Shift; `listen -- 10 0.5` plays the target's sound for 10 seconds at
+half volume.
+
+| Crate | Holds |
+|---|---|
+| `benchside` | The window, `serve` and the command line |
+| `ipc` | Requests to the process that has the device, over a Unix socket or a named pipe |
+| `device` | One NanoKVM-USB in use: choosing it, reconnecting, its newest picture, its sound, its input |
+| `ms2131` | The HDMI capture chip |
+| `ch9329` | The keyboard and mouse chip |
+| `playback` | Plays a live stream on the computer's output |
+| `usb` | USB devices by identity, opened once; isochronous transfers |
+| `diag` | Diagnostic values and events |
+| `ocr` | Reads the text in a picture, with models that are installed |
+
+## Licenses of what is in it
+
+The Pretendard font is under the [SIL Open Font License](../assets/fonts/Pretendard-OFL.txt),
+the icons of [Tabler Icons](https://tabler.io/icons) are under the
+[MIT license](../assets/fonts/Tabler-Icons-MIT.txt), and `vendor/nusb` keeps its own
+licenses. The Hack font comes with the crate `epaint_default_fonts`. The models for
+reading text are not part of Benchside and have licenses of their own.
+
+`tools/licenses.py` collects the texts of all crates, the fonts, the icons and the
+Rust library. It stops at a crate that brings no text and has none in
+`tools/licenses`: put the text from its repository there.
+
+## Documents
+
+| Document | Holds |
+|---|---|
+| [adr](adr) | Decisions; [ADR 0000](adr/0000-record-architecture-decisions.md) says what belongs there |
+| [usage.md](usage.md) | Using the window |
+| [scripts.md](scripts.md) | The commands |
+| [design.md](design.md) | The window |
+| [branding.md](branding.md) | Name, wording, colours and icon |
+| [ms2131-hid.md](ms2131-hid.md) | What is known of the capture chip |

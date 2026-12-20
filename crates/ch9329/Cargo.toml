@@ -1,0 +1,9 @@
+[package]
+name = "ch9329"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "The CH9329 of a NanoKVM-USB: keyboard and mouse reports to the target, each with its result"
+
+[dependencies]
+nusb = "0.2.9"
