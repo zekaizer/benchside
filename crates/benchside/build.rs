@@ -52,5 +52,6 @@ fn windows_resources() {
         .status()
         .unwrap_or_else(|e| panic!("{windres}: {e}"));
     assert!(status.success(), "{windres}: {status}");
-    println!("cargo:rustc-link-arg-bins={object}");
+    // Also for the tests, which load the icon.
+    println!("cargo:rustc-link-arg={object}");
 }

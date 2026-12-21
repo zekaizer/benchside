@@ -21,6 +21,8 @@ mod setup;
 mod shots;
 mod speaker;
 mod symbols;
+#[cfg(windows)]
+mod taskbar;
 mod theme;
 mod typing;
 mod video;
@@ -71,7 +73,7 @@ pub fn run(wanted: Wanted, events: Log) -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(NAME)
-            .with_icon(icon::app())
+            .with_icon(icon::window())
             .with_inner_size([f32::from(width), f32::from(height)])
             .with_min_inner_size(MIN_SIZE),
         // Ctrl+C and the like have to reach the target as keys.
@@ -419,6 +421,8 @@ impl eframe::App for App {
 
     /// Also runs while the window is hidden.
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        #[cfg(windows)]
+        taskbar::apply();
         if ctx.input(|i| i.viewport().visible() == Some(false)) {
             self.painted.hidden();
         }
