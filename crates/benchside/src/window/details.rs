@@ -163,7 +163,7 @@ impl Details {
         }
         let builder = ViewportBuilder::default()
             .with_title("Benchside diagnostics")
-            .with_icon(icon::app())
+            .with_icon(icon::window())
             .with_inner_size([1080.0, 800.0])
             .with_min_inner_size([CARD_WIDTH + 2.0 * CARD_GAP, 320.0]);
         let (details, device) = (self.clone(), device.clone());
@@ -181,6 +181,9 @@ impl Details {
     }
 
     fn content(&self, ui: &mut Ui, device: &Handle) {
+        // Its first pass may come before one of the main window.
+        #[cfg(windows)]
+        super::taskbar::apply();
         if ui.input(|i| i.viewport().close_requested()) {
             *self.window() = Window::default();
             ui.ctx().request_repaint_of(ViewportId::ROOT);
