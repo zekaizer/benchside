@@ -76,7 +76,7 @@ In `assets/icon/`:
 
 - `benchside.svg`: the source for 20 px and up.
 - `benchside-16.svg`: the source for 16 px. Flat, with a simpler pointer.
-- `benchside-256.png` (window), `benchside-macos-512.png` (Dock, with a margin), `benchside.ico` (Windows file icon, 16 to 256 px): rendered from the SVGs with Chromium. Render them again when an SVG changes.
+- `benchside-256.png` (window), `benchside-macos-512.png` (Dock, with a margin), `benchside.ico` (Windows file and window icon, 16 to 256 px, with the sizes for every scaling up to 500 %): rendered from the SVGs with Chromium. Render them again when an SVG changes.
 - A one-colour version (macOS menu bar) is not drawn.
 
 Avoid: Sipeed or NanoKVM shapes, a photo-like device, a generic play or camera symbol.
