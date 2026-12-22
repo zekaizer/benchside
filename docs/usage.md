@@ -29,8 +29,10 @@ target until you press the right Ctrl key, or on a Mac the right Option key.
 Ctrl+Alt+Del, Alt+Tab and Win+L, and a field for text. Win is Cmd on a Mac. The text
 is typed as on a US keyboard, so the target needs that layout.
 
-The keys of the numeric keypad arrive as those of the top row, and the Hangul/English
-key does not arrive. `benchside key` can send both, see [Scripts](scripts.md).
+The keys of the numeric keypad arrive as those of the top row. The Hangul/English key
+arrives if your keyboard sends it as the right Alt key, which Korean Windows usually
+takes for it; one with a code of its own does not. `benchside key` can send
+all of these, see [Scripts](scripts.md).
 
 ## Picture and sound
 
