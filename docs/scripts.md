@@ -54,9 +54,15 @@ It prints where the picture changed, up to eight parts with the largest first, a
 
 `benchside key --help` lists the names of the keys. Keys are typed as they are, so a
 target that is set to another language than English writes something else.
+`type` turns the target's Caps Lock off for a text with letters and then on again. If it
+does not go off, that is an error, and nothing is typed.
 Text with a character that a US keyboard does not have is an error, and none of it is
 typed. What `key --hold` or `mouse press` holds stays down after the command, until
 `release` or until Benchside ends. If Benchside is killed, it may stay down.
+
+`benchside state` tells which lock keys are on at the target, as `input.caps_lock`,
+`input.num_lock` and `input.scroll_lock`; they count only while `input.target_connected`
+is true. Without Num Lock `kp0` to `kp9` move the cursor on Windows, for example.
 
 ## Wait for the screen
 
