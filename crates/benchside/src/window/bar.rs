@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use device::PictureSettings;
 use device::bars::Bars;
-use device::input::{self, Input};
+use device::input::{self, CAPS_LOCK, Input, NUM_LOCK, SCROLL_LOCK};
 use device::{Live, State, Unit};
 use eframe::egui::{
     Align, Align2, Atoms, Button, Color32, Label, Layout, Margin, Popup, PopupCloseBehavior, Pos2,
@@ -42,6 +42,8 @@ pub enum Status {
     NoSound(String),
     /// Relative mode, and the mouse is not the target's.
     Unlocked,
+    /// It is on at the target.
+    CapsLock,
     /// The mode and the frame rate.
     Stream(String),
     /// What was just asked for, so before all others.
@@ -62,6 +64,7 @@ impl Status {
         sound: Option<String>,
         stream: String,
     ) -> Status {
+        let [(_, _, caps_lock), ..] = locks(&input);
         match (input, mouse) {
             (input::State::Unavailable(why), _) => Status::NoInput(why),
             (input::State::Ready(info), _) if !info.connected => Status::Unseen,
@@ -72,8 +75,9 @@ impl Status {
             (_, mouse) => match (driver, sound) {
                 (Some(result), _) => Status::Driver(result),
                 (None, Some(why)) => Status::NoSound(why),
-                (None, None) if mouse == Mode::Absolute => Status::Stream(stream),
-                (None, None) => Status::Unlocked,
+                (None, None) if mouse != Mode::Absolute => Status::Unlocked,
+                (None, None) if caps_lock => Status::CapsLock,
+                (None, None) => Status::Stream(stream),
             },
         }
     }
@@ -97,6 +101,7 @@ impl Status {
             Status::NoSignal => "No signal",
             Status::NoSound(_) => "No sound",
             Status::Unlocked => "Click the picture to move the target's mouse",
+            Status::CapsLock => "Caps Lock is on",
             Status::Stream(text) => text,
             Status::Shot(News::Copied) => "Picture copied",
             Status::Shot(News::Saved(_)) => "Picture saved",
@@ -270,6 +275,20 @@ const COMBINATIONS: [[(&str, &str); 2]; 4] = [
         ("Win+L", "Cmd+L on a Mac"),
     ],
 ];
+
+/// The lock keys: their names, usages and whether they are on at the target.
+fn locks(state: &input::State) -> [(&'static str, u8, bool); 3] {
+    let info = match state {
+        // Of a target that does not see the keyboard the chip has only old values.
+        input::State::Ready(info) if info.connected => Some(info),
+        _ => None,
+    };
+    [
+        ("Caps", CAPS_LOCK, info.is_some_and(|i| i.caps_lock)),
+        ("Num", NUM_LOCK, info.is_some_and(|i| i.num_lock)),
+        ("Scroll", SCROLL_LOCK, info.is_some_and(|i| i.scroll_lock)),
+    ]
+}
 
 const TOOLS: [&str; 4] = ["Send", "Mouse", "Sound", "View"];
 /// Of a device, in characters, so that the status has room beside it.
@@ -635,6 +654,18 @@ impl App {
                         }
                     });
                 }
+                ui.add_space(GAP);
+                caption(ui, "Lock keys, as they are on the target");
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = GAP;
+                    let locks = locks(&live.input.state());
+                    for (name, usage, on) in locks {
+                        let button = shared_button(name, locks.len()).selected(on);
+                        if ui.add(button).clicked() {
+                            self.gate.send(&live.input, input::chord(&[usage]));
+                        }
+                    }
+                });
                 ui.separator();
                 self.typing.show(ui, &self.gate, &live.input);
             });
@@ -675,13 +706,17 @@ mod tests {
     const UNLOCKED: Mode = Mode::Relative { locked: false };
 
     fn ready(connected: bool) -> input::State {
-        input::State::Ready(Info {
+        input::State::Ready(info(connected, false))
+    }
+
+    fn info(connected: bool, caps_lock: bool) -> Info {
+        Info {
             version: 0x38,
             connected,
             num_lock: false,
-            caps_lock: false,
+            caps_lock,
             scroll_lock: false,
-        })
+        }
     }
 
     /// Without a signal and sound, and with a driver change that failed.
@@ -775,6 +810,33 @@ mod tests {
         );
         assert_eq!(status(UNLOCKED, None, None), Status::Unlocked);
         assert_eq!(status(ABSOLUTE, None, None), Status::Stream("60".into()));
+    }
+
+    #[test]
+    fn caps_lock_is_told_unless_there_is_more_to_tell() {
+        let status = |connected, mouse, sound: Option<&str>| {
+            let input = input::State::Ready(info(connected, true));
+            let sound = sound.map(String::from);
+            Status::new(input, true, mouse, true, None, sound, "60".into())
+        };
+        assert_eq!(status(true, ABSOLUTE, None), Status::CapsLock);
+        assert_eq!(status(true, UNLOCKED, None), Status::Unlocked);
+        assert_eq!(
+            status(true, ABSOLUTE, Some("muted")),
+            Status::NoSound("muted".into())
+        );
+        assert_eq!(status(false, ABSOLUTE, None), Status::Unseen);
+    }
+
+    #[test]
+    fn the_lock_keys_are_shown_as_the_target_has_them() {
+        let on = |state| locks(&state).map(|(_, _, on)| on);
+        assert_eq!(on(ready(true)), [false, false, false]);
+        let caps = input::State::Ready(info(true, true));
+        assert_eq!(on(caps), [true, false, false]);
+        let unseen = input::State::Ready(info(false, true));
+        assert_eq!(on(unseen), [false; 3], "what the chip says is old");
+        assert_eq!(on(input::State::Disconnected), [false; 3]);
     }
 
     #[test]

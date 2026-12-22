@@ -15,9 +15,16 @@ use crate::Notify;
 
 /// Usages of the HID keyboard page.
 pub const LEFT_SHIFT: u8 = 0xE1;
+pub const CAPS_LOCK: u8 = 0x39;
+pub const SCROLL_LOCK: u8 = 0x47;
+pub const NUM_LOCK: u8 = 0x53;
 
 /// How often the chip is asked about the target.
 const INFO_EVERY: Duration = Duration::from_secs(1);
+/// How long after a lock key it is asked: the target sets the light first.
+const LOCK_SHOWS: Duration = Duration::from_millis(50);
+/// The longest wait for the target to turn Caps Lock on or off.
+const LOCK_WAIT: Duration = Duration::from_secs(1);
 /// Unanswered questions in a row that end the connection.
 const MAX_SILENCE: u32 = 3;
 /// The wait after the chip was not found or lost.
@@ -52,6 +59,11 @@ pub enum Action {
     Wheel(i8),
     /// Let go of every key and button.
     ReleaseAll,
+    /// If the target's Caps Lock is on, turn it off until [`Action::CapsLockBack`].
+    /// [`Error::CapsLock`] if the target does not do so.
+    CapsLockOff,
+    /// Turn Caps Lock on again if [`Action::CapsLockOff`] turned it off.
+    CapsLockBack,
 }
 
 /// Press `usages` together, then let go of them in reverse.
@@ -75,6 +87,8 @@ pub enum Error {
     Disconnected,
     /// The chip did not answer, or refused.
     NotTaken(String),
+    /// The target's Caps Lock is on, and stays on.
+    CapsLock,
     /// The device was closed.
     Closed,
     /// By [`Input::stop`], or because nobody wants it any more.
@@ -88,6 +102,7 @@ impl fmt::Display for Error {
             Error::TooManyKeys => write!(f, "six other keys are already down"),
             Error::Disconnected => write!(f, "keyboard and mouse are disconnected"),
             Error::NotTaken(why) => write!(f, "input not taken: {why}"),
+            Error::CapsLock => write!(f, "the target's Caps Lock is on and does not go off"),
             Error::Closed => write!(f, "the device was closed"),
             Error::Stopped => write!(f, "stopped: the target has only a part of the input"),
         }
@@ -402,6 +417,9 @@ impl Worker {
                     for request in requests {
                         let (result, lost) = self.perform(chip, &mut held, &request);
                         request.answer(&result);
+                        if request.actions.iter().any(is_lock) {
+                            ask_at = ask_at.min(Instant::now() + LOCK_SHOWS);
+                        }
                         if let Some(why) = lost {
                             let asked = switch.map(|s| s.answer);
                             answer(asked, Err(Error::Unavailable(why.clone())));
@@ -417,6 +435,7 @@ impl Worker {
                 for report in held.apply(Action::ReleaseAll).unwrap_or_default() {
                     let _ = chip.send(report);
                 }
+                let _ = self.carry_out(chip, &mut held, Action::CapsLockBack);
                 return Ok(match self.closing() {
                     true => Next::End,
                     false => Next::Follow(switched),
@@ -426,7 +445,7 @@ impl Worker {
             if Instant::now() >= ask_at {
                 ask_at = Instant::now() + INFO_EVERY;
                 match self.ask(chip) {
-                    Ok(()) => silence = 0,
+                    Ok(_) => silence = 0,
                     Err(e @ ch9329::Error::Transport(_)) => return Err(e.to_string()),
                     Err(e) => {
                         silence += 1;
@@ -440,11 +459,12 @@ impl Worker {
     }
 
     /// Ask the chip about the target.
-    fn ask<T: Transport>(&self, chip: &mut Chip<T>) -> Result<(), ch9329::Error> {
+    fn ask<T: Transport>(&self, chip: &mut Chip<T>) -> Result<Info, ch9329::Error> {
         let info = chip.info();
         self.count(chip);
-        self.set(State::Ready(info?));
-        Ok(())
+        let info = info?;
+        self.set(State::Ready(info));
+        Ok(info)
     }
 
     /// `first` and the requests queued behind it, with motions merged, up to a
@@ -486,24 +506,69 @@ impl Worker {
             if request.stops < self.shared.stops.load(Ordering::Relaxed) || request.unwanted() {
                 return (Err(Error::Stopped), None);
             }
-            let reports = match held.apply(*action) {
-                Ok(reports) => reports,
-                Err(e) => return (Err(e), None),
-            };
-            for report in reports {
-                let sent = chip.send(report);
-                self.count(chip);
-                if sent.is_ok() {
-                    *self.shared.taken.lock().unwrap() = Some(Instant::now());
-                }
-                if let Err(e) = sent {
-                    let why = e.to_string();
-                    let lost = matches!(e, ch9329::Error::Transport(_)).then(|| why.clone());
-                    return (Err(Error::NotTaken(why)), lost);
-                }
+            if let Err(Failure { error, lost }) = self.carry_out(chip, held, *action) {
+                return (Err(error), lost);
             }
         }
         (Ok(()), None)
+    }
+
+    fn carry_out<T: Transport>(
+        &self,
+        chip: &mut Chip<T>,
+        held: &mut Held,
+        action: Action,
+    ) -> Result<(), Failure> {
+        match action {
+            Action::CapsLockOff if self.caps_lock(chip)? => {
+                held.caps_lock_is_off = true;
+                match self.turn_caps_lock(chip, held, false)? {
+                    true => Ok(()),
+                    false => Err(Error::CapsLock.into()),
+                }
+            }
+            Action::CapsLockBack if std::mem::take(&mut held.caps_lock_is_off) => {
+                if !self.caps_lock(chip)? && !self.turn_caps_lock(chip, held, true)? {
+                    tracing::warn!(target: "input", "the target's Caps Lock did not go on again");
+                }
+                Ok(())
+            }
+            _ => {
+                for report in held.apply(action)? {
+                    let sent = chip.send(report);
+                    self.count(chip);
+                    sent?;
+                    *self.shared.taken.lock().unwrap() = Some(Instant::now());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether it is on, as far as the target sees the keyboard.
+    fn caps_lock<T: Transport>(&self, chip: &mut Chip<T>) -> Result<bool, Failure> {
+        let info = self.ask(chip)?;
+        Ok(info.connected && info.caps_lock)
+    }
+
+    /// Press the key; whether the target's Caps Lock is as wanted then.
+    fn turn_caps_lock<T: Transport>(
+        &self,
+        chip: &mut Chip<T>,
+        held: &mut Held,
+        on: bool,
+    ) -> Result<bool, Failure> {
+        for action in chord(&[CAPS_LOCK]) {
+            self.carry_out(chip, held, action)?;
+        }
+        let until = Instant::now() + LOCK_WAIT;
+        while self.caps_lock(chip)? != on {
+            if self.closing() || Instant::now() >= until {
+                return Ok(false);
+            }
+            thread::sleep(LOOK_EVERY);
+        }
+        Ok(true)
     }
 
     /// Answer requests with `error` until the link is switched or `time` is over.
@@ -563,6 +628,38 @@ impl Worker {
         drop(state);
         (self.notify)();
     }
+}
+
+/// Why an action was not carried out.
+struct Failure {
+    error: Error,
+    /// Why the chip is lost, if it is.
+    lost: Option<String>,
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Failure {
+        Failure { error, lost: None }
+    }
+}
+
+impl From<ch9329::Error> for Failure {
+    fn from(e: ch9329::Error) -> Failure {
+        let why = e.to_string();
+        let lost = matches!(e, ch9329::Error::Transport(_)).then(|| why.clone());
+        Failure {
+            error: Error::NotTaken(why),
+            lost,
+        }
+    }
+}
+
+/// Whether it presses a lock key.
+fn is_lock(action: &Action) -> bool {
+    let Action::Key { usage, down: true } = *action else {
+        return false;
+    };
+    [CAPS_LOCK, NUM_LOCK, SCROLL_LOCK].contains(&usage)
 }
 
 fn answer(to: Option<Answer>, result: Result<(), Error>) {
@@ -625,6 +722,8 @@ struct Held {
     keyboard: Keyboard,
     buttons: Buttons,
     pointer: Pointer,
+    /// Because of [`Action::CapsLockOff`].
+    caps_lock_is_off: bool,
 }
 
 /// The chip is two mice to the target, each with buttons of its own.
@@ -683,6 +782,8 @@ impl Held {
                 let mouse = buttons.then(|| self.mouse(0));
                 return Ok(keyboard.into_iter().chain(mouse).collect());
             }
+            // Up to the target's Caps Lock, which is not known here.
+            Action::CapsLockOff | Action::CapsLockBack => None,
         };
         Ok(changed.into_iter().collect())
     }

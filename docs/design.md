@@ -59,7 +59,8 @@ is `Benchside`.
 6. Changing the driver of the device failed or needs a restart.
 7. There is no sound.
 8. How to start moving the target's mouse, in relative mode.
-9. The capture mode and the frame rate.
+9. Caps Lock is on at the target.
+10. The capture mode and the frame rate.
 
 For 6 seconds after Copy and Save it says instead how that went. After Save there
 is a button to show the file. A text from Send is told the same way: how far it is,
@@ -78,7 +79,8 @@ a button for each. On Windows, a device that is not set up has the button "Set u
 
 **Menus** hold what is done in one or two clicks: Send, Mouse, Sound, View,
 More. Send has the combinations that the system of this computer may keep for
-itself, and a field for text. While one is open, the target gets no mouse and no keys, so that the click
+itself, the three lock keys, and a field for text. A lock key is marked while it is on
+at the target, and the menu stays open behind it to show that. While one is open, the target gets no mouse and no keys, so that the click
 that closes it does nothing there. It closes by itself after a combination of keys
 and after another way for the mouse to move, because the target is used next. The sound is off until it is turned on in its
 menu, and is not received before that. More has the

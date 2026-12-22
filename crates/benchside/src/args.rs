@@ -89,6 +89,7 @@ pub enum Command {
     ///
     /// A line break is Enter. The target has to be set to a US layout and to
     /// English, or it writes something else.
+    /// If its Caps Lock is on, it is turned off for the text and then on again.
     Type {
         /// `-` reads it from the standard input
         text: String,

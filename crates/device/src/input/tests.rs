@@ -199,6 +199,12 @@ struct Wire {
     away: u32,
     silent: bool,
     connections: u32,
+    /// The target's Caps Lock.
+    caps_lock: bool,
+    /// The target does not change it.
+    caps_lock_stays: bool,
+    /// The target does not see the keyboard.
+    unseen: bool,
 }
 
 impl Transport for Line {
@@ -211,9 +217,14 @@ impl Transport for Line {
             return Ok(()); // no command
         }
         let command = frame[3];
-        let data: &[u8] = if command == 1 { &[0x30, 1, 0] } else { &[0] };
+        let info = [0x30, u8::from(!w.unseen), u8::from(w.caps_lock) << 1];
+        let data: &[u8] = if command == 1 { &info } else { &[0] };
         if command != 1 {
-            w.sent.push((command, frame[5..frame.len() - 1].to_vec()));
+            let sent = frame[5..frame.len() - 1].to_vec();
+            if command == 2 && sent.contains(&CAPS_LOCK) && !w.caps_lock_stays {
+                w.caps_lock = !w.caps_lock;
+            }
+            w.sent.push((command, sent));
         }
         if !w.silent {
             let mut answer = [&[0x57, 0xAB, 0, command | 0x80, data.len() as u8], data].concat();
@@ -510,4 +521,75 @@ fn a_long_text_ends_when_nobody_wants_it_or_it_is_stopped() {
 
     // What comes after is carried out.
     assert_eq!(bench.input.send(chord(&[4])).wait(), Ok(()));
+}
+
+/// The keys that were pressed, one by one, without those that were let go of.
+fn typed(bench: &Bench) -> Vec<u8> {
+    let sent = &bench.line.0.lock().unwrap().sent;
+    sent.iter().map(|(_, r)| r[2]).filter(|k| *k != 0).collect()
+}
+
+#[test]
+fn a_text_is_typed_with_caps_lock_off_and_then_it_is_on_again() {
+    let b = Bench::new();
+    b.until_ready();
+    // The chip was asked before this, so its last answer is out of date.
+    b.line.0.lock().unwrap().caps_lock = true;
+    let text = crate::text::keystrokes("ab").unwrap();
+    assert_eq!(b.input.send(text.clone()).wait(), Ok(()));
+    assert_eq!(typed(&b), [CAPS_LOCK, 4, 5, CAPS_LOCK]);
+    assert!(b.line.0.lock().unwrap().caps_lock);
+
+    let mut w = b.line.0.lock().unwrap();
+    (w.caps_lock, w.sent) = (false, Vec::new());
+    drop(w);
+    assert_eq!(b.input.send(text).wait(), Ok(()));
+    assert_eq!(typed(&b), [4, 5], "it was off");
+}
+
+#[test]
+fn nothing_is_typed_if_caps_lock_stays_on() {
+    let b = Bench::new();
+    b.until_ready();
+    let mut w = b.line.0.lock().unwrap();
+    (w.caps_lock, w.caps_lock_stays) = (true, true);
+    drop(w);
+    let text = crate::text::keystrokes("ab").unwrap();
+    assert_eq!(b.input.send(text).wait(), Err(Error::CapsLock));
+    assert_eq!(b.input.send([Action::CapsLockBack]).wait(), Ok(()));
+    assert_eq!(typed(&b), [CAPS_LOCK], "not pressed again: it is still on");
+}
+
+#[test]
+fn the_locks_of_a_target_that_does_not_see_the_keyboard_do_not_count() {
+    let b = Bench::new();
+    b.until_ready();
+    let mut w = b.line.0.lock().unwrap();
+    (w.caps_lock, w.unseen) = (true, true);
+    drop(w);
+    let text = crate::text::keystrokes("a").unwrap();
+    assert_eq!(b.input.send(text).wait(), Ok(()));
+    assert_eq!(typed(&b), [4]);
+}
+
+#[test]
+fn closing_turns_caps_lock_on_again() {
+    let b = Bench::new();
+    b.until_ready();
+    b.line.0.lock().unwrap().caps_lock = true;
+    assert_eq!(b.input.send([Action::CapsLockOff]).wait(), Ok(()));
+    assert!(!b.line.0.lock().unwrap().caps_lock);
+    let line = b.line.clone();
+    drop(b.running);
+    assert!(line.0.lock().unwrap().caps_lock);
+}
+
+#[test]
+fn a_lock_key_is_seen_soon() {
+    let b = Bench::new();
+    b.until_ready();
+    let pressed = Instant::now();
+    assert_eq!(b.input.send(chord(&[CAPS_LOCK])).wait(), Ok(()));
+    b.until("on", |s| matches!(s, State::Ready(i) if i.caps_lock));
+    assert!(pressed.elapsed() < INFO_EVERY / 2);
 }

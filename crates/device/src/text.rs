@@ -9,16 +9,23 @@ pub fn keystrokes(text: &str) -> Result<Vec<Action>, char> {
 
 /// The keystrokes that type each character of `text`, or its first character
 /// that a US keyboard has no key for. The first ones let go of every key before.
-/// Letters come out in the wrong case while the target has Caps Lock on.
+/// If there are letters, Caps Lock is off from the first to the last: who does not
+/// send all of them has to send [`Action::CapsLockBack`].
 pub fn strokes(text: &str) -> Result<Vec<Vec<Action>>, char> {
     let press = |usage, down| Action::Key { usage, down };
+    let letters = text.contains(|c: char| c.is_ascii_alphabetic());
+    let last = text.chars().count().saturating_sub(1);
     let stroke = |(i, c)| {
         let (usage, shift) = key(c).ok_or(c)?;
         let shift = |down| shift.then_some(press(LEFT_SHIFT, down));
-        let first = (i == 0).then_some(Action::ReleaseAll);
+        let first = [
+            (i == 0).then_some(Action::ReleaseAll),
+            (i == 0 && letters).then_some(Action::CapsLockOff),
+        ];
+        let end = (i == last && letters).then_some(Action::CapsLockBack);
         let typed = [Some(press(usage, true)), Some(press(usage, false))];
-        let all = [first, shift(true)].into_iter().chain(typed);
-        Ok(all.chain([shift(false)]).flatten().collect())
+        let all = first.into_iter().chain([shift(true)]).chain(typed);
+        Ok(all.chain([shift(false), end]).flatten().collect())
     };
     text.chars().enumerate().map(stroke).collect()
 }
@@ -73,16 +80,25 @@ mod tests {
         let key = |usage, down| Action::Key { usage, down };
         let expected = [
             Action::ReleaseAll,
+            Action::CapsLockOff,
             key(0x04, true),
             key(0x04, false),
             key(LEFT_SHIFT, true),
             key(0x05, true),
             key(0x05, false),
             key(LEFT_SHIFT, false),
+            Action::CapsLockBack,
         ];
         assert_eq!(keystrokes("aB").unwrap(), expected);
-        let (a, b) = expected.split_at(3);
+        let (a, b) = expected.split_at(4);
         assert_eq!(strokes("aB").unwrap(), [a, b], "by character");
+    }
+
+    #[test]
+    fn caps_lock_does_not_matter_without_letters() {
+        let typed = keystrokes("1!").unwrap();
+        assert!(!typed.contains(&Action::CapsLockOff));
+        assert!(!typed.contains(&Action::CapsLockBack));
     }
 
     #[test]
