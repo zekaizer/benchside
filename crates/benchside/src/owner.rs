@@ -307,7 +307,8 @@ impl ipc::Owner for Owner {
             .map(|wait| self.prepare(&wait, shown(&input)))
             .transpose()?;
         input.send(strokes).wait_unless(gone).map_err(|e| {
-            let _ = input.send([Action::ReleaseAll]).wait();
+            let undo = [Action::ReleaseAll, Action::CapsLockBack];
+            let _ = input.send(undo).wait();
             e.to_string()
         })?;
         Ok(Acted {

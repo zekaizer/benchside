@@ -169,11 +169,12 @@ fn type_all(
     let total = strokes.len();
     for (typed, stroke) in strokes.into_iter().enumerate() {
         if progress.stop.load(Ordering::Relaxed) {
+            let _ = send(vec![Action::CapsLockBack]);
             return News::Stopped { typed, total };
         }
         if let Err(why) = send(stroke) {
             // Half of a stroke may have arrived.
-            let _ = send(vec![Action::ReleaseAll]);
+            let _ = send(vec![Action::ReleaseAll, Action::CapsLockBack]);
             return News::Failed(why);
         }
         progress.typed.store(typed + 1, Ordering::Relaxed);
@@ -201,14 +202,15 @@ mod tests {
     #[test]
     fn a_text_that_is_stopped_leaves_out_the_rest() {
         let progress = Progress::default();
-        let mut sent = 0;
-        let news = type_all(text::strokes("abcd").unwrap(), &progress, |_| {
-            sent += 1;
-            progress.stop.store(sent == 2, Ordering::Relaxed);
+        let mut sent = Vec::new();
+        let news = type_all(text::strokes("abcd").unwrap(), &progress, |actions| {
+            sent.push(actions);
+            progress.stop.store(sent.len() == 2, Ordering::Relaxed);
             Ok(())
         });
         assert_eq!(news, News::Stopped { typed: 2, total: 4 });
-        assert_eq!(sent, 2);
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[2], [Action::CapsLockBack]);
     }
 
     #[test]
@@ -224,7 +226,7 @@ mod tests {
         });
         assert_eq!(news, News::Failed("refused".into()));
         assert_eq!(sent.len(), 3);
-        assert_eq!(sent[2], [Action::ReleaseAll]);
+        assert_eq!(sent[2], [Action::ReleaseAll, Action::CapsLockBack]);
     }
 
     #[test]
