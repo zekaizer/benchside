@@ -16,7 +16,8 @@ pub struct Gate {
 
 struct Inner {
     open: bool,
-    /// Lets go of what is down on the target because of the window.
+    /// Lets go of what is down on the target because of the window, and ends its
+    /// text.
     releases: Vec<Action>,
 }
 
@@ -83,7 +84,8 @@ impl Inner {
                 button,
                 down: false,
             },
-            Action::ReleaseAll => return self.releases.clear(),
+            Action::CapsLockOff | Action::CapsLockBack => Action::CapsLockBack,
+            Action::ReleaseAll => return self.releases.retain(|r| *r == Action::CapsLockBack),
             _ => return,
         };
         self.releases.retain(|r| *r != release);
@@ -121,6 +123,18 @@ mod tests {
         gate.send(&input, vec![Action::MoveTo { x: 1, y: 1 }, key(6, true)]);
         assert_eq!(releases(&gate), [key(5, false), key(6, false)]);
         gate.send(&input, vec![Action::ReleaseAll]);
+        assert_eq!(releases(&gate), []);
+    }
+
+    #[test]
+    fn it_ends_a_text_of_the_window() {
+        let (gate, input) = gate();
+        let strokes = device::text::strokes("ab").unwrap();
+        gate.send(&input, strokes[0].clone());
+        assert_eq!(releases(&gate), [Action::CapsLockBack]);
+        gate.send(&input, vec![Action::ReleaseAll]);
+        assert_eq!(releases(&gate), [Action::CapsLockBack]);
+        gate.send(&input, strokes[1].clone());
         assert_eq!(releases(&gate), []);
     }
 
