@@ -238,7 +238,8 @@ pub struct Running {
 
 impl Input {
     /// Carry out `actions` in order, with no other input between them, up to
-    /// the first that fails. Waiting for the reply is optional.
+    /// the first that fails. What they press is let go of then, also before any
+    /// other input. Waiting for the reply is optional.
     pub fn send(&self, actions: impl Into<Vec<Action>>) -> Reply {
         let (answer, result) = mpsc::channel();
         let unwanted = Arc::new(AtomicBool::new(false));
@@ -523,21 +524,36 @@ impl Worker {
         held: &mut Held,
         request: &Request,
     ) -> (Result<(), Error>, Option<String>) {
+        if self.closing() {
+            return (Err(Error::Closed), None);
+        }
         if let Err(Failure { error, lost }) = self.settle(chip, held) {
             return (Err(error), lost);
         }
-        for action in request.actions.iter().flat_map(|a| pieces(*a)) {
+        let mut begun = false;
+        let mut actions = request.actions.iter().flat_map(|a| pieces(*a));
+        let done = actions.try_for_each(|action| {
             if self.closing() {
-                return (Err(Error::Closed), None);
+                return Err(Error::Closed.into());
             }
             if request.stops < self.shared.stops.load(Ordering::Relaxed) || request.unwanted() {
-                return (Err(Error::Stopped), None);
+                return Err(Error::Stopped.into());
             }
-            if let Err(Failure { error, lost }) = self.carry_out(chip, held, action) {
-                return (Err(error), lost);
-            }
+            begun = true;
+            self.carry_out(chip, held, action)
+        });
+        let Err(Failure { error, mut lost }) = done else {
+            return (Ok(()), None);
+        };
+        if begun {
+            request.actions.iter().for_each(|a| held.let_go(*a));
         }
-        (Ok(()), None)
+        if lost.is_none() {
+            // Tried again before the next request if this fails.
+            let settled = self.settle(chip, held);
+            lost = settled.err().and_then(|failure| failure.lost);
+        }
+        (Err(error), lost)
     }
 
     fn carry_out<T: Transport>(
@@ -792,6 +808,19 @@ enum Pointer {
 }
 
 impl Held {
+    /// What `action` presses is up again, once [`Worker::settle`] told the chip.
+    fn let_go(&mut self, action: Action) {
+        match action {
+            Action::Key { usage, .. } => self.apply_later(Action::Key { usage, down: false }),
+            Action::Button { button, .. } => self.apply_later(Action::Button {
+                button,
+                down: false,
+            }),
+            Action::ReleaseAll => self.apply_later(action),
+            _ => {}
+        }
+    }
+
     /// Like [`Held::apply`], but [`Worker::settle`] tells the chip.
     fn apply_later(&mut self, action: Action) {
         let reports = self.apply(action);

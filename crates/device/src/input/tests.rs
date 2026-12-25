@@ -217,6 +217,8 @@ enum Lost {
     Nothing,
     /// The chip does not get it.
     Command,
+    /// The chip carries it out.
+    Answer,
 }
 
 impl Wire {
@@ -684,6 +686,59 @@ fn a_button_stays_on_its_mouse_until_that_let_go_of_it() {
     let sent = b.line.0.lock().unwrap().sent.clone();
     let absolute = sent.iter().rfind(|(command, _)| *command == 4).unwrap();
     assert_eq!(absolute.1[1], 0, "no button is down");
+}
+
+#[test]
+fn a_request_that_failed_holds_nothing_down_when_the_next_one_begins() {
+    let b = Bench::new();
+    b.until_ready();
+    let ctrl = 0xE0;
+    // What another request holds stays down.
+    assert_eq!(b.input.send([key(LEFT_SHIFT, true)]).wait(), Ok(()));
+    let mut w = b.line.0.lock().unwrap();
+    w.lose_once(Lost::Answer, |command, data| command == 2 && data[2] == 4);
+    drop(w);
+    // Also what it was to hold.
+    let failed = b.input.send([key(ctrl, true), key(4, true)]);
+    let next = b.input.send([key(5, true)]);
+    assert!(matches!(failed.wait(), Err(Error::NotTaken(_))));
+    assert_eq!(next.wait(), Ok(()));
+    let sent = b.line.0.lock().unwrap().sent.clone();
+    let keys = |r: &(u8, Vec<u8>)| (r.0 == 2).then(|| (r.1[0], r.1[2]));
+    let (shift, both) = (0x02, 0x03);
+    assert_eq!(
+        sent.iter().filter_map(keys).collect::<Vec<_>>(),
+        [(shift, 0), (both, 0), (both, 4), (shift, 0), (shift, 5)]
+    );
+}
+
+#[test]
+fn a_request_that_nobody_wants_any_more_holds_nothing_down() {
+    let b = Bench::new();
+    b.until_ready();
+    let far = Action::MoveBy {
+        dx: 127 * 1_000_000,
+        dy: 0,
+    };
+    let sent = || b.line.0.lock().unwrap().sent.len();
+    let drag = b.input.send([left(true), far, left(false)]);
+    assert_eq!(drag.wait_unless(&|| sent() > 10), Err(Error::Stopped));
+    let sent = b.line.0.lock().unwrap().sent.clone();
+    let mouse = sent.iter().rfind(|(command, _)| *command == 5).unwrap();
+    assert_eq!(mouse.1[1], 0, "no button is down");
+}
+
+#[test]
+fn a_request_that_did_not_begin_lets_go_of_nothing() {
+    let b = Bench::new();
+    let long = begin_a_long_text(&b);
+    let hold = b.input.send([key(5, true)]);
+    let text = b
+        .input
+        .send([Action::ReleaseAll, key(6, true), key(6, false)]);
+    assert_eq!(text.wait_unless(&|| true), Err(Error::Stopped));
+    assert_eq!((long.wait(), hold.wait()), (Ok(()), Ok(())));
+    assert_eq!(b.line.0.lock().unwrap().keys()[2], 5);
 }
 
 /// The keys that were pressed, one by one, without those that were let go of.
