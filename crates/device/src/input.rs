@@ -366,9 +366,14 @@ impl Worker {
     fn run<T: Transport>(self, mut connect: impl FnMut() -> Result<Chip<T>, String>) {
         let mut asked = None;
         let mut let_go: Option<Instant> = None;
+        let mut held = Held::default();
         loop {
             let next = if self.shared.link.is_on() {
-                match connect().and_then(|mut chip| self.serve(&mut chip, &mut asked)) {
+                let served = connect().and_then(|mut chip| {
+                    held = held.anew();
+                    self.serve(&mut chip, &mut asked, &mut held)
+                });
+                match served {
                     Ok(next) => {
                         let_go = Some(Instant::now());
                         next
@@ -407,12 +412,14 @@ impl Worker {
         &self,
         chip: &mut Chip<T>,
         asked: &mut Option<Answer>,
+        held: &mut Held,
     ) -> Result<Next, String> {
-        self.ask(chip).map_err(|e| e.to_string())?;
+        let info = self.info(chip).map_err(|e| e.to_string())?;
+        self.settle_awake(chip, held, info)?;
+        self.set(State::Ready(info));
         answer(asked.take(), Ok(()));
         let mut ask_at = Instant::now() + INFO_EVERY;
         let mut silence = 0;
-        let mut held = Held::default();
         loop {
             let left = ask_at.saturating_duration_since(Instant::now());
             let mut switch = None;
@@ -425,7 +432,7 @@ impl Worker {
                     let requests;
                     (requests, switch) = self.queued(first);
                     for request in requests {
-                        let (result, lost) = self.perform(chip, &mut held, &request);
+                        let (result, lost) = self.perform(chip, held, &request);
                         request.answer(&result);
                         if request.actions.iter().any(is_lock) {
                             ask_at = ask_at.min(Instant::now() + LOCK_SHOWS);
@@ -445,9 +452,12 @@ impl Worker {
             }
             let (ends, switched) = switch.map_or((off, None), |s| (s.ends, Some(s.answer)));
             if self.closing() || ends {
-                held.apply_later(Action::ReleaseAll);
-                let _ = (0..MAX_SILENCE).any(|_| self.settle(chip, &mut held).is_ok());
-                let _ = self.carry_out(chip, &mut held, Action::CapsLockBack);
+                let awake = self.shared.state.lock().unwrap().reaches_target();
+                if awake || held.is_anything_down() {
+                    held.apply_later(Action::ReleaseAll);
+                    let _ = (0..MAX_SILENCE).any(|_| self.settle(chip, held).is_ok());
+                }
+                let _ = self.carry_out(chip, held, Action::CapsLockBack);
                 return Ok(match self.closing() {
                     true => Next::End,
                     false => Next::Follow(switched),
@@ -459,17 +469,7 @@ impl Worker {
                 match self.ask(chip) {
                     Ok(info) => {
                         silence = 0;
-                        // Not while the target sleeps, which this could end.
-                        let settled = match info.connected {
-                            true => self.settle(chip, &mut held),
-                            false => Ok(()),
-                        };
-                        if let Err(Failure {
-                            lost: Some(why), ..
-                        }) = settled
-                        {
-                            return Err(why);
-                        }
+                        self.settle_awake(chip, held, info)?;
                     }
                     Err(e @ ch9329::Error::Transport(_)) => return Err(e.to_string()),
                     Err(e) => {
@@ -485,11 +485,15 @@ impl Worker {
 
     /// Ask the chip about the target.
     fn ask<T: Transport>(&self, chip: &mut Chip<T>) -> Result<Info, ch9329::Error> {
-        let info = chip.info();
-        self.count(chip);
-        let info = info?;
+        let info = self.info(chip)?;
         self.set(State::Ready(info));
         Ok(info)
+    }
+
+    fn info<T: Transport>(&self, chip: &mut Chip<T>) -> Result<Info, ch9329::Error> {
+        let info = chip.info();
+        self.count(chip);
+        info
     }
 
     /// `first` and the requests queued behind it, with motions merged, up to a
@@ -600,6 +604,21 @@ impl Worker {
         self.count(chip);
         held.unsure |= sent.is_err();
         Ok(sent?)
+    }
+
+    /// Like [`Worker::settle`], but not while the target sleeps, which that could
+    /// end. The error is why the chip is lost; another one is left for later.
+    fn settle_awake<T: Transport>(
+        &self,
+        chip: &mut Chip<T>,
+        held: &mut Held,
+        info: Info,
+    ) -> Result<(), String> {
+        if !info.connected {
+            return Ok(());
+        }
+        let failure = self.settle(chip, held).err();
+        failure.and_then(|f| f.lost).map_or(Ok(()), Err)
     }
 
     /// Tell the chip what is down, unless it is known to have that.
@@ -783,7 +802,7 @@ fn join(first: &[Action], then: &[Action]) -> Option<Action> {
     }
 }
 
-/// What is to be down on the target.
+/// What is to be down on the target. It outlasts a connection to the chip.
 #[derive(Default)]
 struct Held {
     keyboard: Keyboard,
@@ -808,6 +827,24 @@ enum Pointer {
 }
 
 impl Held {
+    /// Nothing, on a chip that was connected to anew and may have anything down.
+    fn anew(&self) -> Held {
+        // A button is let go of on the mouse that may still have it, at its place.
+        let pointer = match self.unsure || self.buttons != Buttons::NONE {
+            true => self.pointer,
+            false => Pointer::default(),
+        };
+        Held {
+            pointer,
+            unsure: true,
+            ..Held::default()
+        }
+    }
+
+    fn is_anything_down(&self) -> bool {
+        self.keyboard != Keyboard::default() || self.buttons != Buttons::NONE
+    }
+
     /// What `action` presses is up again, once [`Worker::settle`] told the chip.
     fn let_go(&mut self, action: Action) {
         match action {

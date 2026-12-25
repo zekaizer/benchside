@@ -351,7 +351,7 @@ fn input_returns_once_the_chip_took_it() {
     assert!(b.input.taken_at().is_some_and(|at| at >= begun));
     let sent = b.line.0.lock().unwrap().sent.clone();
     assert_eq!(
-        sent,
+        sent[sent.len() - 2..],
         [
             (2, vec![0, 0, 4, 0, 0, 0, 0, 0]),
             (2, vec![0, 0, 0, 0, 0, 0, 0, 0])
@@ -692,6 +692,7 @@ fn a_button_stays_on_its_mouse_until_that_let_go_of_it() {
 fn a_request_that_failed_holds_nothing_down_when_the_next_one_begins() {
     let b = Bench::new();
     b.until_ready();
+    b.line.0.lock().unwrap().sent.clear();
     let ctrl = 0xE0;
     // What another request holds stays down.
     assert_eq!(b.input.send([key(LEFT_SHIFT, true)]).wait(), Ok(()));
@@ -739,6 +740,51 @@ fn a_request_that_did_not_begin_lets_go_of_nothing() {
     assert_eq!(text.wait_unless(&|| true), Err(Error::Stopped));
     assert_eq!((long.wait(), hold.wait()), (Ok(()), Ok(())));
     assert_eq!(b.line.0.lock().unwrap().keys()[2], 5);
+}
+
+/// The buttons that are down on the mouse of `command`.
+fn buttons(b: &Bench, command: u8) -> Option<u8> {
+    let sent = &b.line.0.lock().unwrap().sent;
+    let last = sent.iter().rfind(|(c, _)| *c == command);
+    last.map(|(_, data)| data[1])
+}
+
+#[test]
+fn a_new_connection_lets_go_of_what_is_down_on_the_chip() {
+    let b = Bench::new();
+    b.until_ready();
+    // From a program that was killed.
+    assert_eq!(b.line.0.lock().unwrap().keys(), NO_KEYS);
+    assert_eq!(buttons(&b, 5), Some(0));
+
+    // From before the line to the chip was lost.
+    let drag = [key(4, true), Action::MoveTo { x: 5, y: 6 }, left(true)];
+    assert_eq!(b.input.send(drag).wait(), Ok(()));
+    b.line.0.lock().unwrap().unplugged = true;
+    b.until("unavailable", |s| matches!(s, State::Unavailable(_)));
+    let mut w = b.line.0.lock().unwrap();
+    assert_eq!(w.keys()[2], 4);
+    w.unplugged = false;
+    drop(w);
+    b.until_ready();
+    assert_eq!(b.line.0.lock().unwrap().keys(), NO_KEYS);
+    assert_eq!(buttons(&b, 4), Some(0), "on the mouse that pressed it");
+}
+
+#[test]
+fn a_target_that_sleeps_is_not_told_anything_before_there_is_input() {
+    let b = Bench::new();
+    b.until_ready();
+    b.line.0.lock().unwrap().unseen = true;
+    assert_eq!(b.input.reconnect().wait(), Ok(()));
+    b.line.0.lock().unwrap().sent.clear();
+    // Neither when this ends nor when it begins.
+    assert_eq!(b.input.reconnect().wait(), Ok(()));
+    assert_eq!(b.line.0.lock().unwrap().sent, []);
+    assert_eq!(b.input.send([key(4, true)]).wait(), Ok(()));
+    let sent = b.line.0.lock().unwrap().sent.clone();
+    let commands: Vec<_> = sent.iter().map(|(command, _)| *command).collect();
+    assert_eq!(commands, [5, 2, 2], "all up, then the key");
 }
 
 /// The keys that were pressed, one by one, without those that were let go of.
