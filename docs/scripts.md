@@ -148,7 +148,8 @@ has the place of every piece of text, and how sure it is.
 
 What is read is a guess: 0 and O, or 1, l and I, are easily mixed up, and spaces get lost.
 `wait text` takes them as the same, leaves out spaces and upper or lower case, and takes
-what is nearly as likely as what was read, so one other letter may be in it. It also
+what is nearly as likely as what was read, so one other letter may be in it. It is
+stricter within words: `ok` is not in `to keep`, nor `100` in `Looking`. It also
 finds a backslash on Korean Windows, which draws a ₩ that `text` prints as W or #.
 Do not rely on a number that `text` prints without looking at the picture.
 

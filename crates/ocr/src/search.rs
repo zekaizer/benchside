@@ -5,13 +5,24 @@ use std::ops::Range;
 
 use crate::Area;
 use crate::models::UNLIKELY;
-use crate::page::{Piece, rows, text};
+use crate::page::{Letter, Piece, rows, text};
 
 /// A text to look for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wanted {
+    /// Without its spaces.
     text: String,
-    folded: Vec<char>,
+    signs: Vec<Sign>,
+}
+
+/// A letter to look for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Sign {
+    /// As [`fold`] gives it.
+    folded: char,
+    is_digit: bool,
+    /// A space is before it.
+    apart: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,18 +64,28 @@ const LIKELY: f32 = -5.0;
 impl Wanted {
     /// An error in words if it has no letter, or one that is never read.
     pub fn new(text: &str) -> Result<Wanted, String> {
-        let folded: Vec<char> = text.chars().flat_map(fold).collect();
-        if folded.is_empty() {
+        let mut signs = Vec::new();
+        let mut apart = false;
+        for letter in text.chars() {
+            signs.extend(fold(letter).into_iter().map(|folded| Sign {
+                folded,
+                is_digit: letter.is_ascii_digit(),
+                apart,
+            }));
+            apart = letter.is_whitespace();
+        }
+        if signs.is_empty() {
             return Err("write the text to look for".into());
         }
-        if let Some(never) = folded.iter().find(|c| !crate::models::known(**c)) {
+        let mut folded = signs.iter().map(|s| s.folded);
+        if let Some(never) = folded.find(|c| !crate::models::known(*c)) {
             return Err(format!(
                 "{never} is never read: only ASCII, Korean, ₩, ° and …"
             ));
         }
         Ok(Wanted {
             text: text.split_whitespace().collect(),
-            folded,
+            signs,
         })
     }
 
@@ -86,8 +107,7 @@ impl Wanted {
             let read = self.find_in(&row, &line);
             for piece in row {
                 if !read.iter().any(|f| f.area.touches(&piece.area))
-                    && let Some((place, likely)) = self.likely(piece)
-                    && likely >= LIKELY
+                    && let Some(place) = self.likely_in(piece)
                 {
                     found.push(piece.between(place, &line));
                 }
@@ -102,38 +122,54 @@ impl Wanted {
         let lines = rows(pieces).into_iter().map(|row| text(&row));
         let lines = lines.map(|line| (self.letters_off(&line), line));
         let (off, line) = lines.min_by_key(|(off, _)| *off)?;
-        (off * 2 <= self.folded.len()).then_some(line)
+        (off * 2 <= self.signs.len()).then_some(line)
     }
 
     /// How many letters have to be put in, left out or changed for this text to be in
     /// `line`.
     fn letters_off(&self, line: &str) -> usize {
         // For each number of letters of the text, what it takes to end with them here.
-        let mut off: Vec<usize> = (0..=self.folded.len()).collect();
-        let mut least = self.folded.len();
+        let mut off: Vec<usize> = (0..=self.signs.len()).collect();
+        let mut least = self.signs.len();
         for read in line.chars().flat_map(fold) {
             let mut before = off[0];
-            for (i, &wanted) in (1..).zip(&self.folded) {
-                let changed = before + usize::from(!alike(wanted, read));
+            for (i, wanted) in (1..).zip(&self.signs) {
+                let changed = before + usize::from(!alike(wanted.folded, read));
                 before = off[i];
                 off[i] = changed.min(off[i] + 1).min(off[i - 1] + 1);
             }
-            least = least.min(off[self.folded.len()]);
+            least = least.min(off[self.signs.len()]);
         }
         least
     }
 
+    /// The part of `piece`, from one pixel to another, that is likely enough this text.
+    fn likely_in(&self, piece: &Piece) -> Option<Range<f32>> {
+        let is_whole = |place: &Range<f32>| {
+            let letter = |l: &Letter| l.letter;
+            let mut letters = piece.letters.iter();
+            let before = letters.clone().take_while(|l| l.at < place.start).last();
+            let behind = letters.find(|l| l.at >= place.end);
+            self.is_whole(before.map(letter), behind.map(letter))
+        };
+        let likely = |in_words| {
+            let place = self.likely(piece, in_words);
+            place.filter(|(_, likely)| *likely >= LIKELY)
+        };
+        let whole = || likely(false).filter(|(place, _)| is_whole(place));
+        likely(true).or_else(whole).map(|(place, _)| place)
+    }
+
     /// The part of `piece` that is this text with the highest likelihood, from one pixel
     /// to another, and the natural logarithm of it against that of what was read there.
-    fn likely(&self, piece: &Piece) -> Option<(Range<f32>, f32)> {
+    /// `in_words`: with a space only where the text has one, and digits only for digits.
+    fn likely(&self, piece: &Piece, in_words: bool) -> Option<(Range<f32>, f32)> {
         let least = UNLIKELY.ln();
         // For each letter of the text the best way to be in it at this step, and the best
         // to be in the gap behind it: how likely, and the step at which the text began.
         let never = (f32::NEG_INFINITY, 0);
-        let (mut within, mut behind) = (
-            vec![never; self.folded.len()],
-            vec![never; self.folded.len()],
-        );
+        let (mut within, mut behind) =
+            (vec![never; self.signs.len()], vec![never; self.signs.len()]);
         let better = |a: (f32, usize), b: (f32, usize)| if b.0 > a.0 { b } else { a };
         let mut best = (never, 0);
         for (step, possible) in piece.steps.likely.iter().enumerate() {
@@ -142,18 +178,25 @@ impl Wanted {
                 fitting.map(|(_, likely)| *likely).fold(least, f32::max)
             };
             let read = of(&|_| true);
-            let gap = of(&|letter| letter.is_none_or(char::is_whitespace)) - read;
+            let gap = of(&|letter| letter.is_none()) - read;
+            let space = of(&|letter| letter.is_none_or(char::is_whitespace)) - read;
             // From the last to the first, as each needs what the one before it was.
-            for (i, &wanted) in self.folded.iter().enumerate().rev() {
+            for (i, &wanted) in self.signs.iter().enumerate().rev() {
                 let begun = match i.checked_sub(1) {
                     None => (0.0, step),
-                    Some(before) if self.folded[before] == wanted => behind[before],
+                    Some(before) if self.signs[before].folded == wanted.folded => behind[before],
                     Some(before) => better(behind[before], within[before]),
                 };
-                let letter = of(&|letter| {
-                    letter.is_some_and(|l| matches!(fold(l)[..], [read] if alike(wanted, read)))
-                }) - read;
+                let fits = |l: char| match in_words {
+                    true => wanted.is(l),
+                    false => wanted.is_like(l),
+                };
+                let letter = of(&|letter| letter.is_some_and(fits)) - read;
                 let gone_on = better(behind[i], within[i]);
+                let gap = match self.signs.get(i + 1) {
+                    Some(next) if next.apart || !in_words => space,
+                    _ => gap,
+                };
                 behind[i] = (gone_on.0 + gap, gone_on.1);
                 let begun = better(within[i], begun);
                 within[i] = (begun.0 + letter, begun.1);
@@ -166,6 +209,39 @@ impl Wanted {
         let ((likely, start), end) = best;
         let at = |step: usize| step as f32 * piece.steps.wide;
         likely.is_finite().then(|| (at(start)..at(end), likely))
+    }
+
+    /// Whether it does not begin or end within a word, with these letters beside it.
+    fn is_whole(&self, before: Option<char>, behind: Option<char>) -> bool {
+        let goes_on = |sign: Option<&Sign>, beside: Option<char>| {
+            sign.is_some_and(|s| s.folded.is_alphanumeric())
+                && beside.is_some_and(char::is_alphanumeric)
+        };
+        !goes_on(self.signs.first(), before) && !goes_on(self.signs.last(), behind)
+    }
+
+    /// Whether what was read at `places` can be a part of a word, or of several: with no
+    /// space where the text has none, and digits only for digits.
+    fn is_in_words(&self, row: &[&Piece], places: &[(usize, usize)]) -> bool {
+        let apart = |((p, l), (q, m)): ((usize, usize), (usize, usize))| {
+            let mut between = row[p].letters.iter().take(m).skip(l);
+            p != q || between.any(|l| l.letter.is_whitespace())
+        };
+        let pairs = places.windows(2).map(|pair| (pair[0], pair[1]));
+        if pairs
+            .zip(&self.signs[1..])
+            .any(|(pair, sign)| apart(pair) && !sign.apart)
+        {
+            return false;
+        }
+        let other_kind = places
+            .iter()
+            .zip(&self.signs)
+            .filter_map(|(&(p, l), sign)| {
+                let read = row[p].letters[l];
+                (read.letter.is_ascii_digit() != sign.is_digit).then(|| row[p].likely(read, sign))
+            });
+        other_kind.sum::<f32>() >= LIKELY
     }
 
     fn find_in(&self, row: &[&Piece], line: &str) -> Vec<Found> {
@@ -181,15 +257,23 @@ impl Wanted {
             .collect();
         let mut found = Vec::new();
         let mut at = 0;
-        while let Some(part) = folded.get(at..at + self.folded.len()) {
-            let same = |((read, ..), wanted): (&(char, usize, usize), &char)| alike(*wanted, *read);
-            if !part.iter().zip(&self.folded).all(same) {
+        while let Some(part) = folded.get(at..at + self.signs.len()) {
+            let same =
+                |((read, ..), wanted): (&(char, usize, usize), &Sign)| alike(wanted.folded, *read);
+            let (_, first, from) = part[0];
+            let (_, last, to) = part[part.len() - 1];
+            let places = part.iter().map(|&(_, p, l)| (p, l));
+            let letter = |piece: usize, l: usize| row[piece].letters.get(l).map(|l| l.letter);
+            let before = from.checked_sub(1).and_then(|l| letter(first, l));
+            let behind = letter(last, to + 1);
+            if !part.iter().zip(&self.signs).all(same)
+                || !(self.is_whole(before, behind)
+                    || self.is_in_words(row, &places.collect::<Vec<_>>()))
+            {
                 at += 1;
                 continue;
             }
             at += part.len();
-            let (_, first, from) = part[0];
-            let (_, last, to) = part[part.len() - 1];
             let mut area = row[first].part(from, if first == last { to } else { usize::MAX });
             let mut text = String::new();
             for (p, piece) in (first..).zip(&row[first..=last]) {
@@ -215,7 +299,39 @@ impl Wanted {
     }
 }
 
+impl Sign {
+    fn is_like(&self, letter: char) -> bool {
+        matches!(fold(letter)[..], [read] if alike(self.folded, read))
+    }
+
+    /// The same, but a digit is not like a letter.
+    fn is(&self, letter: char) -> bool {
+        letter.is_ascii_digit() == self.is_digit && self.is_like(letter)
+    }
+}
+
 impl Piece {
+    /// The natural logarithm of how likely `sign` is where `read` was read, against that.
+    fn likely(&self, read: Letter, sign: &Sign) -> f32 {
+        let step = (read.at / self.steps.wide) as usize;
+        let near = self
+            .steps
+            .likely
+            .iter()
+            .skip(step.saturating_sub(1))
+            .take(3);
+        let best = |possible: &Vec<(Option<char>, f32)>, fits: &dyn Fn(Option<char>) -> bool| {
+            let fitting = possible.iter().filter(|(letter, _)| fits(*letter));
+            fitting
+                .map(|(_, likely)| *likely)
+                .fold(f32::NEG_INFINITY, f32::max)
+        };
+        let against = near.map(|possible| {
+            best(possible, &|letter| letter.is_some_and(|l| sign.is(l))) - best(possible, &|_| true)
+        });
+        against.fold(f32::NEG_INFINITY, f32::max)
+    }
+
     /// What is there from one pixel to another.
     fn between(&self, place: Range<f32>, line: &str) -> Found {
         let left = (place.start as u32).min(self.area.width - 1);
@@ -256,7 +372,7 @@ impl Piece {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::page::{Letter, Steps, tests::piece};
+    use crate::page::{Steps, tests::piece};
 
     fn found(wanted: &str, pieces: &[Piece]) -> Vec<(Area, String)> {
         let found = Wanted::new(wanted).unwrap().find(pieces);
@@ -295,6 +411,55 @@ mod tests {
         let wanted = Wanted::new("CO M3").unwrap();
         assert!(!wanted.exactly(&wanted.find(&pieces)[0].text));
         assert!(wanted.exactly(&wanted.find(&[piece("COM3", (0, 0))])[0].text));
+    }
+
+    #[test]
+    fn a_part_of_a_word_is_not_a_number() {
+        let looking = [piece("Looking for option IO", (0, 0))];
+        for number in ["100", "10", "1"] {
+            let found = found(number, &looking);
+            // "IO" could be a 10 as a whole.
+            assert!(found.iter().all(|(area, _)| area.x >= 190), "{found:?}");
+        }
+        assert_eq!(found("look", &[piece("100k", (0, 0))]).len(), 1);
+        assert_eq!(found("look", &[piece("a100km", (0, 0))]), []);
+        assert_eq!(found("opt1on", &looking).len(), 1, "all of a word");
+    }
+
+    #[test]
+    fn a_number_in_a_word_is_found_if_the_letter_can_be_one() {
+        let ms = |one: f32| {
+            unsure(&[
+                &[('l', 0.9), ('1', one)][..],
+                &[('_', 1.0)],
+                &[('0', 1.0)],
+                &[('m', 1.0)],
+                &[('s', 1.0)],
+            ])
+        };
+        assert_eq!(found("10", &[ms(0.02)]).len(), 1);
+        assert_eq!(found("10", &[ms(0.002)]), []);
+        assert_eq!(found("10ms", &[ms(0.002)]).len(), 1, "all of the word");
+    }
+
+    #[test]
+    fn a_text_is_not_made_of_the_ends_of_two_words() {
+        let line = [piece("Do you need to keep it? 100 % of 3 GB", (0, 0))];
+        for wanted in ["ok", "tok", "dto"] {
+            assert_eq!(found(wanted, &line), [], "{wanted}");
+        }
+        // Spaces do not count for whole words.
+        for wanted in ["to keep", "tokeep", "100%", "3GB", "need to k", "it?"] {
+            assert_eq!(found(wanted, &line).len(), 1, "{wanted}");
+        }
+        let steps = [
+            &[('t', 1.0)][..],
+            &[('o', 1.0)],
+            &[(' ', 1.0)],
+            &[('k', 1.0)],
+            &[('e', 1.0)],
+        ];
+        assert_eq!(found("ok", &[unsure(&steps)]), []);
     }
 
     #[test]

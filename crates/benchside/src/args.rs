@@ -356,7 +356,8 @@ pub enum WaitFor {
     ///
     /// It is read with the models that `ocr install` installs. Spaces do not count, nor
     /// do upper and lower case and what is easily mixed up, such as 0 and O or 1, l and
-    /// I. A label that goes over two lines is not found: wait for one of its lines.
+    /// I. This is stricter within words: `ok` is not in `to keep`, nor 100 in `Looking`.
+    /// A label that goes over two lines is not found: wait for one of its lines.
     ///
     /// A text that comes and goes while a picture is being read is missed: reading takes
     /// up to some seconds, and then goes on with the picture of that moment. --region
