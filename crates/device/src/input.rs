@@ -25,6 +25,8 @@ const INFO_EVERY: Duration = Duration::from_secs(1);
 const LOCK_SHOWS: Duration = Duration::from_millis(50);
 /// The longest wait for the target to turn Caps Lock on or off.
 const LOCK_WAIT: Duration = Duration::from_secs(1);
+/// How soon the chip is told again what is down, if it did not take a report.
+const TELL_AGAIN: Duration = Duration::from_millis(50);
 /// Unanswered questions in a row that end the connection.
 const MAX_SILENCE: u32 = 3;
 /// The wait after the chip was not found or lost.
@@ -427,6 +429,9 @@ impl Worker {
                         if request.actions.iter().any(is_lock) {
                             ask_at = ask_at.min(Instant::now() + LOCK_SHOWS);
                         }
+                        if held.unsure {
+                            ask_at = ask_at.min(Instant::now() + TELL_AGAIN);
+                        }
                         if let Some(why) = lost {
                             let asked = switch.map(|s| s.answer);
                             answer(asked, Err(Error::Unavailable(why.clone())));
@@ -439,9 +444,8 @@ impl Worker {
             }
             let (ends, switched) = switch.map_or((off, None), |s| (s.ends, Some(s.answer)));
             if self.closing() || ends {
-                for report in held.apply(Action::ReleaseAll).unwrap_or_default() {
-                    let _ = chip.send(report);
-                }
+                held.apply_later(Action::ReleaseAll);
+                let _ = (0..MAX_SILENCE).any(|_| self.settle(chip, &mut held).is_ok());
                 let _ = self.carry_out(chip, &mut held, Action::CapsLockBack);
                 return Ok(match self.closing() {
                     true => Next::End,
@@ -452,7 +456,20 @@ impl Worker {
             if Instant::now() >= ask_at {
                 ask_at = Instant::now() + INFO_EVERY;
                 match self.ask(chip) {
-                    Ok(_) => silence = 0,
+                    Ok(info) => {
+                        silence = 0;
+                        // Not while the target sleeps, which this could end.
+                        let settled = match info.connected {
+                            true => self.settle(chip, &mut held),
+                            false => Ok(()),
+                        };
+                        if let Err(Failure {
+                            lost: Some(why), ..
+                        }) = settled
+                        {
+                            return Err(why);
+                        }
+                    }
                     Err(e @ ch9329::Error::Transport(_)) => return Err(e.to_string()),
                     Err(e) => {
                         silence += 1;
@@ -506,6 +523,9 @@ impl Worker {
         held: &mut Held,
         request: &Request,
     ) -> (Result<(), Error>, Option<String>) {
+        if let Err(Failure { error, lost }) = self.settle(chip, held) {
+            return (Err(error), lost);
+        }
         for action in request.actions.iter().flat_map(|a| pieces(*a)) {
             if self.closing() {
                 return (Err(Error::Closed), None);
@@ -541,15 +561,39 @@ impl Worker {
                 Ok(())
             }
             _ => {
+                if let Some(report) = held.leave(action) {
+                    self.report(chip, held, report)?;
+                }
                 for report in held.apply(action)? {
-                    let sent = chip.send(report);
-                    self.count(chip);
-                    sent?;
+                    self.report(chip, held, report)?;
                     *self.shared.taken.lock().unwrap() = Some(Instant::now());
                 }
                 Ok(())
             }
         }
+    }
+
+    /// Returns once the chip has taken `report`, which `held` agrees with.
+    fn report<T: Transport>(
+        &self,
+        chip: &mut Chip<T>,
+        held: &mut Held,
+        report: Report,
+    ) -> Result<(), Failure> {
+        let sent = chip.send(report);
+        self.count(chip);
+        held.unsure |= sent.is_err();
+        Ok(sent?)
+    }
+
+    /// Tell the chip what is down, unless it is known to have that.
+    fn settle<T: Transport>(&self, chip: &mut Chip<T>, held: &mut Held) -> Result<(), Failure> {
+        if held.unsure {
+            self.report(chip, held, held.mouse(0))?;
+            self.report(chip, held, Report::Keyboard(held.keyboard))?;
+            held.unsure = false;
+        }
+        Ok(())
     }
 
     /// Whether it is on, as far as the target sees the keyboard.
@@ -723,12 +767,15 @@ fn join(first: &[Action], then: &[Action]) -> Option<Action> {
     }
 }
 
-/// What the target was last told.
+/// What is to be down on the target.
 #[derive(Default)]
 struct Held {
     keyboard: Keyboard,
     buttons: Buttons,
     pointer: Pointer,
+    /// The chip may have something else down: it did not take a report, or was
+    /// not told yet.
+    unsure: bool,
     /// Because of [`Action::CapsLockOff`].
     caps_lock_is_off: bool,
 }
@@ -745,7 +792,14 @@ enum Pointer {
 }
 
 impl Held {
-    /// The reports that carry out `action`; none if it changes nothing.
+    /// Like [`Held::apply`], but [`Worker::settle`] tells the chip.
+    fn apply_later(&mut self, action: Action) {
+        let reports = self.apply(action);
+        self.unsure |= reports.is_ok_and(|r| !r.is_empty());
+    }
+
+    /// The reports that carry out `action`, behind that of [`Held::leave`]; none
+    /// if it changes nothing.
     fn apply(&mut self, action: Action) -> Result<Vec<Report>, Error> {
         let changed = match action {
             Action::Key { usage, down: true } => {
@@ -765,22 +819,19 @@ impl Held {
             }
             Action::Wheel(notches) => (notches != 0).then(|| self.mouse(notches)),
             Action::MoveTo { x, y } => {
-                let mut reports = self.leave(|p| matches!(p, Pointer::At { .. }));
                 self.pointer = Pointer::At { x, y };
-                reports.push(self.mouse(0));
-                return Ok(reports);
+                Some(self.mouse(0))
             }
             Action::MoveBy { dx: 0, dy: 0 } => None,
             Action::MoveBy { dx, dy } => {
-                let mut reports = self.leave(|p| *p == Pointer::Relative);
                 self.pointer = Pointer::Relative;
-                reports.extend(steps(dx, dy).map(|(dx, dy)| Report::Relative {
+                let step = |(dx, dy)| Report::Relative {
                     buttons: self.buttons,
                     dx,
                     dy,
                     wheel: 0,
-                }));
-                return Ok(reports);
+                };
+                return Ok(steps(dx, dy).map(step).collect());
             }
             Action::ReleaseAll => {
                 let keys = std::mem::take(&mut self.keyboard) != Keyboard::default();
@@ -814,17 +865,20 @@ impl Held {
         }
     }
 
-    /// Let go of the buttons on the mouse in use, unless it `stays` in use.
-    /// The next report presses them on the other one.
-    fn leave(&self, stays: impl Fn(&Pointer) -> bool) -> Vec<Report> {
-        if stays(&self.pointer) || self.buttons == Buttons::NONE {
-            return Vec::new();
-        }
+    /// Lets go of the buttons on the mouse in use if `action` moves the other
+    /// one, which gets them with its next report. The chip has to have taken this
+    /// before that: only the mouse in use is told again.
+    fn leave(&self, action: Action) -> Option<Report> {
+        let stays = match action {
+            Action::MoveTo { .. } => self.pointer != Pointer::Relative,
+            Action::MoveBy { dx, dy } => self.pointer == Pointer::Relative || (dx, dy) == (0, 0),
+            _ => true,
+        };
         let released = Held {
             buttons: Buttons::NONE,
             ..*self
         };
-        vec![released.mouse(0)]
+        (!stays && self.buttons != Buttons::NONE).then(|| released.mouse(0))
     }
 }
 
