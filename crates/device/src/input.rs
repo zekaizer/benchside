@@ -506,14 +506,14 @@ impl Worker {
         held: &mut Held,
         request: &Request,
     ) -> (Result<(), Error>, Option<String>) {
-        for action in &request.actions {
+        for action in request.actions.iter().flat_map(|a| pieces(*a)) {
             if self.closing() {
                 return (Err(Error::Closed), None);
             }
             if request.stops < self.shared.stops.load(Ordering::Relaxed) || request.unwanted() {
                 return (Err(Error::Stopped), None);
             }
-            if let Err(Failure { error, lost }) = self.carry_out(chip, held, *action) {
+            if let Err(Failure { error, lost }) = self.carry_out(chip, held, action) {
                 return (Err(error), lost);
             }
         }
@@ -826,6 +826,19 @@ impl Held {
         };
         vec![released.mouse(0)]
     }
+}
+
+/// `action` in parts of one step each, so that a long way can be stopped.
+fn pieces(action: Action) -> impl Iterator<Item = Action> {
+    let (whole, way) = match action {
+        Action::MoveBy { dx, dy } => (None, (dx, dy)),
+        _ => (Some(action), (0, 0)),
+    };
+    let step = |(dx, dy): (i8, i8)| Action::MoveBy {
+        dx: dx.into(),
+        dy: dy.into(),
+    };
+    whole.into_iter().chain(steps(way.0, way.1).map(step))
 }
 
 /// A motion in steps that fit a report.

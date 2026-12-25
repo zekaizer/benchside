@@ -561,6 +561,27 @@ fn a_long_text_ends_when_nobody_wants_it_or_it_is_stopped() {
     assert_eq!(bench.input.send(chord(&[4])).wait(), Ok(()));
 }
 
+#[test]
+fn a_long_way_of_the_pointer_can_be_stopped() {
+    let b = Bench::new();
+    b.until_ready();
+    let sent = || b.line.0.lock().unwrap().sent.len();
+    let far = Action::MoveBy {
+        dx: 127 * 1_000_000,
+        dy: 0,
+    };
+    let moved = b.input.send([far]);
+    while sent() < 10 {
+        thread::yield_now();
+    }
+    assert_eq!(b.input.stop().wait(), Ok(()));
+    assert_eq!(moved.wait(), Err(Error::Stopped));
+    assert!(sent() < 1_000_000, "{}", sent());
+    let moved = b.input.send([far]);
+    drop(b.running);
+    assert_eq!(moved.wait(), Err(Error::Closed));
+}
+
 /// The keys that were pressed, one by one, without those that were let go of.
 fn typed(bench: &Bench) -> Vec<u8> {
     let sent = &bench.line.0.lock().unwrap().sent;
