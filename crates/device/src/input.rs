@@ -140,8 +140,9 @@ impl Default for Link {
 }
 
 impl Link {
+    /// Once this is false, what was sent before it was switched is in the queue.
     fn is_on(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.load(Ordering::Acquire)
     }
 }
 
@@ -205,7 +206,8 @@ type Answer = Sender<Result<(), Error>>;
 
 /// The [`Link`] was switched, or is to be made anew.
 struct Switch {
-    anew: bool,
+    /// The connection there is now ends.
+    ends: bool,
     /// Once that is done.
     answer: Answer,
 }
@@ -278,9 +280,10 @@ impl Input {
     }
 
     fn switch(&self, on: bool, anew: bool) -> Reply {
-        self.shared.link.0.store(on, Ordering::Relaxed);
+        self.shared.link.0.store(on, Ordering::Release);
         let (answer, result) = mpsc::channel();
-        let _ = self.queue.send(Message::Switched(Switch { anew, answer }));
+        let ends = anew || !on;
+        let _ = self.queue.send(Message::Switched(Switch { ends, answer }));
         Reply {
             result,
             unwanted: Arc::default(),
@@ -410,8 +413,12 @@ impl Worker {
         loop {
             let left = ask_at.saturating_duration_since(Instant::now());
             let mut switch = None;
+            // The message for it comes in its turn, but not if it was switched
+            // through the input of an earlier stream.
+            let mut off = !self.shared.link.is_on();
             match self.inbox.recv_timeout(left) {
                 Ok(first) => {
+                    off = false;
                     let requests;
                     (requests, switch) = self.queued(first);
                     for request in requests {
@@ -430,8 +437,8 @@ impl Worker {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Ok(Next::End),
             }
-            let (anew, switched) = switch.map_or((false, None), |s| (s.anew, Some(s.answer)));
-            if self.closing() || !self.shared.link.is_on() || anew {
+            let (ends, switched) = switch.map_or((off, None), |s| (s.ends, Some(s.answer)));
+            if self.closing() || ends {
                 for report in held.apply(Action::ReleaseAll).unwrap_or_default() {
                     let _ = chip.send(report);
                 }

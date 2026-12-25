@@ -403,6 +403,44 @@ fn disconnecting_lets_go_of_the_keys_and_of_the_chip() {
     assert_eq!(b.line.0.lock().unwrap().connections, 2);
 }
 
+/// Long enough that more is sent before it ends.
+#[track_caller]
+fn begin_a_long_text(b: &Bench) -> Reply {
+    b.until_ready();
+    let long = b.input.send(chord(&[4]).repeat(100_000));
+    while b.line.0.lock().unwrap().sent.is_empty() {
+        thread::yield_now();
+    }
+    long
+}
+
+#[test]
+fn what_was_sent_before_disconnecting_is_carried_out() {
+    let b = Bench::new();
+    let long = begin_a_long_text(&b);
+    let last_key = b.input.send(chord(&[5]));
+    let disconnected = b.input.disconnect();
+    assert_eq!(long.wait(), Ok(()));
+    assert_eq!(last_key.wait(), Ok(()));
+    assert_eq!(disconnected.wait(), Ok(()));
+    assert_eq!(b.input.state(), State::Disconnected);
+}
+
+#[test]
+fn connecting_soon_after_disconnecting_lets_go_of_the_keys_too() {
+    let b = Bench::new();
+    let long = begin_a_long_text(&b);
+    let held = b.input.send([key(5, true)]);
+    let disconnected = b.input.disconnect();
+    let connected = b.input.connect();
+    let next = b.input.send([key(6, true)]);
+    for reply in [long, held, disconnected, connected, next] {
+        assert_eq!(reply.wait(), Ok(()));
+    }
+    let last = b.line.0.lock().unwrap().sent.last().cloned();
+    assert_eq!(last, Some((2, vec![0, 0, 6, 0, 0, 0, 0, 0])));
+}
+
 #[test]
 fn reconnecting_lets_go_of_the_keys_and_takes_the_chip_anew() {
     let b = Bench::new();
