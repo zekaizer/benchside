@@ -311,10 +311,8 @@ impl ipc::Owner for Owner {
         let then = then
             .map(|wait| self.prepare(&wait, shown(&input)))
             .transpose()?;
-        input.send(strokes).wait_unless(gone).map_err(|e| {
-            let _ = input.send([Action::CapsLockBack]).wait();
-            e.to_string()
-        })?;
+        let typed = input.send(strokes).wait_unless(gone);
+        typed.map_err(|e| e.to_string())?;
         Ok(Acted {
             picture: None,
             waited: self.finish_after(then, gone)?,

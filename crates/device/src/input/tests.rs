@@ -202,6 +202,8 @@ struct Wire {
     connections: u32,
     /// The target's Caps Lock.
     caps_lock: bool,
+    /// When it changed: the light follows a little later.
+    turned: Option<Instant>,
     /// The target does not change it.
     caps_lock_stays: bool,
     /// The target does not see the keyboard.
@@ -219,6 +221,8 @@ enum Lost {
     Command,
     /// The chip carries it out.
     Answer,
+    /// The chip refuses it.
+    Refused,
 }
 
 impl Wire {
@@ -255,16 +259,23 @@ impl Transport for Line {
         if lost == Lost::Command {
             return Ok(());
         }
-        let info = [0x30, u8::from(!w.unseen), u8::from(w.caps_lock) << 1];
-        let data: &[u8] = if command == 1 { &info } else { &[0] };
-        if command != 1 {
+        let late = |at: Instant| at.elapsed() < LOCK_SHOWS / 2;
+        let light = w.caps_lock != w.turned.is_some_and(late);
+        let info = [0x30, u8::from(!w.unseen), u8::from(light) << 1];
+        let data: &[u8] = match command {
+            _ if lost == Lost::Refused => &[0xE5],
+            1 => &info,
+            _ => &[0],
+        };
+        if command != 1 && lost != Lost::Refused {
             let sent = frame[5..frame.len() - 1].to_vec();
             if command == 2 && sent.contains(&CAPS_LOCK) && !w.caps_lock_stays {
                 w.caps_lock = !w.caps_lock;
+                w.turned = Some(Instant::now());
             }
             w.sent.push((command, sent));
         }
-        if !w.silent && lost == Lost::Nothing {
+        if !w.silent && lost != Lost::Answer {
             let mut answer = [&[0x57, 0xAB, 0, command | 0x80, data.len() as u8], data].concat();
             answer.push(answer.iter().fold(0, |s, b| s.wrapping_add(*b)));
             w.arriving.extend(answer);
@@ -870,6 +881,60 @@ fn caps_lock_goes_on_again_although_an_answer_is_lost() {
     let text = crate::text::keystrokes("a").unwrap();
     assert_eq!(b.input.send(text).wait(), Ok(()), "it is typed");
     assert!(caps_lock_comes_back(&b));
+}
+
+#[test]
+fn a_caps_lock_key_that_worked_although_it_failed_is_made_up_for() {
+    let b = Bench::new();
+    b.until_ready();
+    let mut w = b.line.0.lock().unwrap();
+    w.caps_lock = true;
+    // Refused at once, so the light does not show it yet.
+    w.lose_once(Lost::Refused, |command, data| {
+        command == 2 && data == NO_KEYS
+    });
+    drop(w);
+    let failed = b.input.send([Action::CapsLockOff]).wait();
+    assert!(matches!(failed, Err(Error::NotTaken(_))), "{failed:?}");
+    assert!(caps_lock_comes_back(&b));
+    assert_eq!(b.line.0.lock().unwrap().keys(), NO_KEYS);
+}
+
+#[test]
+fn a_text_within_another_one_leaves_caps_lock_off() {
+    let b = Bench::new();
+    b.until_ready();
+    b.line.0.lock().unwrap().caps_lock = true;
+    // The window sends a text in strokes.
+    let [first, last] = <[_; 2]>::try_from(crate::text::strokes("ab").unwrap()).unwrap();
+    assert_eq!(b.input.send(first).wait(), Ok(()));
+    let script = crate::text::keystrokes("c").unwrap();
+    assert_eq!(b.input.send(script).wait(), Ok(()));
+    assert!(!b.line.0.lock().unwrap().caps_lock);
+    assert_eq!(b.input.send(last).wait(), Ok(()));
+    assert_eq!(typed(&b), [CAPS_LOCK, 4, 6, 5, CAPS_LOCK]);
+    assert!(b.line.0.lock().unwrap().caps_lock);
+}
+
+#[test]
+fn caps_lock_goes_on_again_after_a_text_that_failed() {
+    let strokes = crate::text::strokes("ab").unwrap();
+    let whole = vec![strokes.concat()];
+    // The keystroke that is lost: of a text in one, and the first and the last
+    // of one in strokes.
+    for (requests, lost) in [(whole, 5), (strokes[..1].to_vec(), 4), (strokes, 5)] {
+        let b = Bench::new();
+        b.until_ready();
+        let mut w = b.line.0.lock().unwrap();
+        w.caps_lock = true;
+        w.lose_once(Lost::Command, move |c, data| c == 2 && data[2] == lost);
+        drop(w);
+        let results = requests.into_iter().map(|r| b.input.send(r).wait());
+        let results: Vec<_> = results.collect();
+        assert!(results.last().unwrap().is_err());
+        assert!(caps_lock_comes_back(&b), "{lost}");
+        assert_eq!(b.line.0.lock().unwrap().keys(), NO_KEYS);
+    }
 }
 
 #[test]

@@ -62,9 +62,11 @@ pub enum Action {
     /// Let go of every key and button.
     ReleaseAll,
     /// If the target's Caps Lock is on, turn it off until [`Action::CapsLockBack`].
-    /// [`Error::CapsLock`] if the target does not do so.
+    /// [`Error::CapsLock`] if the target does not do so. A request that fails
+    /// takes this back.
     CapsLockOff,
-    /// Turn Caps Lock on again if [`Action::CapsLockOff`] turned it off.
+    /// Turn Caps Lock on again if [`Action::CapsLockOff`] turned it off and no
+    /// other text needs it off. Done also by a request that fails before this.
     CapsLockBack,
 }
 
@@ -455,7 +457,7 @@ impl Worker {
                 let awake = self.shared.state.lock().unwrap().reaches_target();
                 if awake || held.is_anything_down() {
                     held.apply_later(Action::ReleaseAll);
-                    held.typing = false;
+                    held.texts = 0;
                     let _ = (0..MAX_SILENCE).any(|_| self.settle(chip, held).is_ok());
                 }
                 return Ok(match self.closing() {
@@ -531,20 +533,21 @@ impl Worker {
         if self.closing() {
             return (Err(Error::Closed), None);
         }
-        if let Err(Failure { error, lost }) = self.settle(chip, held) {
-            return (Err(error), lost);
-        }
+        let texts = held.texts;
         let mut begun = false;
         let mut actions = request.actions.iter().flat_map(|a| pieces(*a));
-        let done = actions.try_for_each(|action| {
-            if self.closing() {
-                return Err(Error::Closed.into());
-            }
-            if request.stops < self.shared.stops.load(Ordering::Relaxed) || request.unwanted() {
-                return Err(Error::Stopped.into());
-            }
-            begun = true;
-            self.carry_out(chip, held, action)
+        let settled = self.settle(chip, held);
+        let done = settled.and_then(|()| {
+            actions.try_for_each(|action| {
+                if self.closing() {
+                    return Err(Error::Closed.into());
+                }
+                if request.stops < self.shared.stops.load(Ordering::Relaxed) || request.unwanted() {
+                    return Err(Error::Stopped.into());
+                }
+                begun = true;
+                self.carry_out(chip, held, action)
+            })
         });
         let Err(Failure { error, mut lost }) = done else {
             return (Ok(()), None);
@@ -552,6 +555,7 @@ impl Worker {
         if begun {
             request.actions.iter().for_each(|a| held.let_go(*a));
         }
+        held.texts = texts.saturating_sub(request.ends_texts());
         if lost.is_none() {
             // Tried again before the next request if this fails.
             let settled = self.settle(chip, held);
@@ -568,7 +572,7 @@ impl Worker {
     ) -> Result<(), Failure> {
         match action {
             Action::CapsLockOff => {
-                held.typing = true;
+                held.texts += 1;
                 if self.caps_lock(chip)? {
                     held.caps_lock_was_on = true;
                     if !self.turn_caps_lock(chip, held, false)? {
@@ -578,7 +582,7 @@ impl Worker {
                 Ok(())
             }
             Action::CapsLockBack => {
-                held.typing = false;
+                held.texts = held.texts.saturating_sub(1);
                 match self.settle(chip, held) {
                     // Tried again soon: the text is typed.
                     Err(Failure { lost: None, .. }) => Ok(()),
@@ -658,21 +662,25 @@ impl Worker {
     ) -> Result<bool, Failure> {
         let mut key = chord(&[CAPS_LOCK]).into_iter();
         let pressed = key.try_for_each(|action| self.carry_out(chip, held, action));
-        if pressed.is_err() {
+        let turned = pressed.and_then(|()| {
+            let until = Instant::now() + LOCK_WAIT;
+            while self.caps_lock(chip)? != on {
+                if self.closing() || Instant::now() >= until {
+                    return Ok(false);
+                }
+                thread::sleep(LOOK_EVERY);
+            }
+            Ok(true)
+        });
+        if turned.is_err() {
             held.let_go(Action::Key {
                 usage: CAPS_LOCK,
                 down: false,
             });
+            // The key may have worked, and whoever asks next has to see that.
+            thread::sleep(LOCK_SHOWS);
         }
-        pressed?;
-        let until = Instant::now() + LOCK_WAIT;
-        while self.caps_lock(chip)? != on {
-            if self.closing() || Instant::now() >= until {
-                return Ok(false);
-            }
-            thread::sleep(LOOK_EVERY);
-        }
-        Ok(true)
+        turned
     }
 
     /// Answer requests with `error` until the link is switched or `time` is over.
@@ -780,6 +788,12 @@ impl Request {
         self.senders.iter().all(unwanted)
     }
 
+    /// How many texts of earlier requests it ends.
+    fn ends_texts(&self) -> u32 {
+        let count = |of| self.actions.iter().filter(|a| **a == of).count() as u32;
+        count(Action::CapsLockBack).saturating_sub(count(Action::CapsLockOff))
+    }
+
     fn answer(&self, result: &Result<(), Error>) {
         for sender in &self.senders {
             // Fails when the sender does not wait.
@@ -829,9 +843,11 @@ struct Held {
     /// The chip may have something else down: it did not take a report, or was
     /// not told yet.
     unsure: bool,
-    /// From [`Action::CapsLockOff`] to [`Action::CapsLockBack`].
-    typing: bool,
-    /// Before that, and it has not been turned on again.
+    /// Those that are between their [`Action::CapsLockOff`] and
+    /// [`Action::CapsLockBack`]. A command can type between two strokes of the
+    /// window.
+    texts: u32,
+    /// Before the first of them, and it has not been turned on again.
     caps_lock_was_on: bool,
 }
 
@@ -862,7 +878,7 @@ impl Held {
     }
 
     fn owes_caps_lock(&self) -> bool {
-        self.caps_lock_was_on && !self.typing
+        self.caps_lock_was_on && self.texts == 0
     }
 
     fn is_anything_down(&self) -> bool {
