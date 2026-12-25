@@ -294,6 +294,10 @@ pub enum Condition {
         #[serde(with = "base64_text")]
         png: Vec<u8>,
         still_ms: u64,
+        /// It is all of a picture that the owner gave, which can have another size by now.
+        /// Without this, a PNG of a size that no picture has is an error.
+        #[serde(default)]
+        whole: bool,
     },
     /// Has not changed for this many milliseconds.
     Stable(u64),

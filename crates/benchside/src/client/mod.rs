@@ -457,7 +457,15 @@ fn wait(until: WaitFor, before: Parts, look: &Look) -> Result<Wait, String> {
             cropped = crop.crop;
             let still_ms = still.map_or(0, ms);
             let png = read(&png)?;
-            (Condition::Differs { png, still_ms }, parts)
+            let whole = false;
+            (
+                Condition::Differs {
+                    png,
+                    still_ms,
+                    whole,
+                },
+                parts,
+            )
         }
         WaitFor::Change { time, crop, parts } => {
             cropped = crop.crop;

@@ -66,7 +66,10 @@ impl Owner {
         {
             return Err("the time to be stable for is longer than the time limit".into());
         }
-        if let Ok(live) = self.live()
+        // The target can change its mode while the one who waits reads the picture.
+        let goes_on = matches!(wait.condition, Condition::Differs { whole: true, .. });
+        if !goes_on
+            && let Ok(live) = self.live()
             && !watch.fits(live.picture.whole())
         {
             return Err(outside(live.picture.area()));
@@ -79,8 +82,15 @@ impl Owner {
         }
         let goal = match &wait.condition {
             Condition::Matches(png) => Goal::Matches(self.reference(&watch, png)?),
-            Condition::Differs { png, still_ms } => Goal::Differs {
-                from: self.reference(&watch, png)?,
+            Condition::Differs {
+                png,
+                still_ms,
+                whole,
+            } => Goal::Differs {
+                from: match whole {
+                    true => watch.reference(png)?,
+                    false => self.reference(&watch, png)?,
+                },
                 still: Duration::from_millis(*still_ms),
             },
             Condition::Stable(ms) => Goal::Stable(Duration::from_millis(*ms)),

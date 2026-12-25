@@ -297,6 +297,7 @@ pub fn until(
         wait.condition = Condition::Differs {
             png: last.png,
             still_ms: 0,
+            whole: true,
         };
     }
 }
@@ -460,6 +461,7 @@ mod tests {
         let changed = Condition::Differs {
             png: screens[0].clone(),
             still_ms: 0,
+            whole: true,
         };
         assert_eq!(asked[1].condition, changed);
         assert!(asked[1].timeout_ms <= 10_000 && asked[1].keep == Keep::Picture);
