@@ -1,13 +1,17 @@
 //! Reads the text in pictures of the target (ADR 0006). The owner gives the pictures and
 //! tells when they change.
 
+mod frames;
+mod old;
+
 use std::time::{Duration, Instant};
 
 use device::bars::Area;
 use ipc::{Condition, Ended, Reading, Region, Wait, Waited};
-use ocr::{Error, Eyes, Looked, Models, Page, Piece, Script, Wanted};
+use ocr::{Error, Eyes, Looked, Models, Page, Piece, RgbImage, Script, Wanted};
 use serde_json::json;
 
+use self::old::Old;
 use crate::models;
 use crate::owner::part;
 use crate::process;
@@ -28,7 +32,7 @@ pub fn open(script: Script) -> Result<Models, String> {
 pub struct Pages {
     /// Each with its part, or with none for all of the picture.
     pages: Vec<(Option<Region>, Page)>,
-    /// In this nothing is read.
+    /// A text with its middle in one of them does not count.
     ignored: Vec<Region>,
     /// What the last picture took.
     looked: Looked,
@@ -53,8 +57,8 @@ pub struct Seen {
     pub before: Vec<Found>,
     /// The line most like it, if nothing was found.
     pub nearest: Option<String>,
-    /// The last picture that was read.
-    pub png: Vec<u8>,
+    /// The last picture, if there was one.
+    pub png: Option<Vec<u8>>,
 }
 
 impl Pages {
@@ -85,8 +89,13 @@ impl Pages {
         })
     }
 
-    /// Read what `changed` in the target's picture.
-    fn look(&mut self, eyes: &impl Eyes, png: &[u8], changed: &[Region]) -> Result<(), String> {
+    /// Read what `changed` in the target's picture, and return this.
+    fn look(
+        &mut self,
+        eyes: &impl Eyes,
+        png: &[u8],
+        changed: &[Region],
+    ) -> Result<RgbImage, String> {
         let begun = Instant::now();
         let picture = picture(png)?;
         let (width, height) = picture.size();
@@ -102,7 +111,7 @@ impl Pages {
             self.looked.lines_kept += looked.lines_kept;
         }
         self.took = begun.elapsed();
-        Ok(())
+        Ok(picture.pixels())
     }
 
     /// For the diagnostic values.
@@ -116,11 +125,12 @@ impl Pages {
         }
     }
 
-    /// With their places in the target's picture.
+    /// With their places in the target's picture. Not those of which all is ignored.
     fn pieces(&self) -> impl Iterator<Item = Vec<Piece>> {
         let ignored = |piece: &Piece| {
-            let middle = piece.area.middle();
-            self.ignored.iter().any(|i| area_of(i).holds(middle))
+            let y = piece.area.middle().1;
+            let mut letters = piece.letters.iter();
+            letters.all(|l| self.ignores((piece.area.x + l.at as u32, y)))
         };
         self.pages.iter().map(move |(region, page)| {
             let (x, y) = region.map_or((0, 0), |r| (r.x, r.y));
@@ -133,8 +143,13 @@ impl Pages {
         })
     }
 
+    fn ignores(&self, place: (u32, u32)) -> bool {
+        self.ignored.iter().any(|i| area_of(i).holds(place))
+    }
+
     fn find(&self, wanted: &Wanted) -> Vec<Found> {
         let found = self.pieces().flat_map(|pieces| wanted.find(&pieces));
+        let found = found.filter(|f| !self.ignores(f.area.middle()));
         let found = found.map(|f| Found {
             region: region_of(f.area),
             text: f.text,
@@ -206,21 +221,25 @@ fn within((width, height): (u32, u32), region: Option<Region>) -> Result<Area, S
 /// Read the target's picture, and again when it changes, until `wanted` is in it or the
 /// time of `first` is over. `see` carries out a wait at the owner; `first` is one that
 /// ends once there is a picture, and gives all of it. `new`: what is in the first picture
-/// does not count. `tell` gets what is for the diagnostic values.
+/// does not count. No tolerance counts either. `tell` gets what is for the diagnostic values.
 pub fn until(
     eyes: &impl Eyes,
     wanted: &Wanted,
     new: bool,
-    first: Wait,
+    mut first: Wait,
     mut see: impl FnMut(Wait) -> Result<Waited, String>,
     mut tell: impl FnMut(Reading),
 ) -> Result<Seen, String> {
     let begun = Instant::now();
     let timeout = Duration::from_millis(first.timeout_ms);
+    // A text is few of the pixels.
+    first.tolerance = 0.0;
+    for watched in &mut first.regions {
+        watched.tolerance = 0.0;
+    }
     let regions: Vec<Region> = first.regions.iter().map(|r| r.region).collect();
     let mut pages = Pages::new(&regions, &first.ignored);
-    // What was read last, and which of what was found there is old.
-    let (mut pieces, mut before) = (Vec::new(), None::<Vec<Found>>);
+    let (mut pieces, mut old) = (Vec::new(), None::<Old>);
     let mut wait = first;
     let mut pictures = 0;
     let waited_for = |found: bool, pictures| Reading::Waited {
@@ -230,32 +249,36 @@ pub fn until(
     };
     loop {
         let waited = see(wait.clone())?;
-        let last = waited.last.ok_or("the owner gave no picture")?;
         if waited.ended != Ended::Met {
             tell(waited_for(false, pictures));
+            // Without a signal by now, it is the one that was read last.
+            let read = match wait.condition {
+                Condition::Differs { png, .. } => Some(png),
+                _ => None,
+            };
             return Ok(Seen {
                 found: vec![],
-                before: before.unwrap_or_default(),
+                before: old.map_or(vec![], |old| old.seen()),
                 nearest: wanted.nearest(&pieces),
-                png: last.png,
+                png: waited.last.map(|last| last.png).or(read),
             });
         }
+        let last = waited.last.ok_or("the owner gave no picture")?;
         // The first time everything is new, whatever it says.
-        pages.look(eyes, &last.png, &waited.changed)?;
+        let picture = pages.look(eyes, &last.png, &waited.changed)?;
         tell(pages.told(pictures == 0));
         pictures += 1;
-        let now: Vec<Piece> = pages.pieces().flatten().collect();
+        pieces = pages.pieces().flatten().collect();
         let mut found = pages.find(wanted);
         if new {
-            let old = |f: &mut Found| {
-                let up = scrolled(&pieces, &now, &f.region);
-                let was =
-                    |b: &Found| near(b.region.y, f.region.y, up) && near(b.region.x, f.region.x, 0);
-                before.as_ref().is_none_or(|b| b.iter().any(was))
+            found = match &mut old {
+                Some(old) => old.look(picture, pieces.clone(), found),
+                None => {
+                    old = Some(Old::new(picture, pieces.clone(), found));
+                    vec![]
+                }
             };
-            before = Some(found.extract_if(.., old).collect());
         }
-        pieces = now;
         let left = timeout.saturating_sub(begun.elapsed());
         if !found.is_empty() || left.is_zero() {
             tell(waited_for(!found.is_empty(), pictures));
@@ -265,50 +288,18 @@ pub fn until(
             };
             return Ok(Seen {
                 found,
-                before: before.unwrap_or_default(),
+                before: old.map_or(vec![], |old| old.seen()),
                 nearest,
-                png: last.png,
+                png: Some(last.png),
             });
         }
         wait.timeout_ms = left.as_millis() as u64;
         wait.condition = Condition::Differs {
             png: last.png,
             still_ms: 0,
+            whole: true,
         };
     }
-}
-
-/// Whether `before` is `up` pixels below `now`, as exactly as a place is read.
-fn near(before: u32, now: u32, up: i64) -> bool {
-    (i64::from(before) - i64::from(now) - up).abs() <= 4
-}
-
-/// How far the text at `place` in `now` has moved up since `before`, by the lines that
-/// begin where its line begins: those of the same window.
-fn scrolled(before: &[Piece], now: &[Piece], place: &Region) -> i64 {
-    let middle = area_of(place).middle();
-    let Some(line) = now.iter().find(|p| p.area.holds(middle)) else {
-        return 0;
-    };
-    let beside = |p: &&Piece| near(p.area.x, line.area.x, 0);
-    let moves: Vec<i64> = now
-        .iter()
-        .filter(beside)
-        .flat_map(|now| {
-            let same = before
-                .iter()
-                .filter(beside)
-                .filter(|b| b.text() == now.text());
-            same.map(|b| i64::from(b.area.y) - i64::from(now.area.y))
-        })
-        .collect();
-    let agree = |up: i64| moves.iter().filter(|m| (*m - up).abs() <= 4).count();
-    // The shortest one if several explain as many lines.
-    let best = moves
-        .iter()
-        .copied()
-        .max_by_key(|&up| (agree(up), -up.abs()));
-    best.unwrap_or(0)
 }
 
 /// A part of `png`, this many times smaller.
@@ -327,21 +318,32 @@ mod tests {
     use std::cell::RefCell;
 
     use ipc::Keep;
-    use ocr::{Letter, Read, RgbImage};
+    use ocr::{Letter, Read};
 
     use super::*;
 
-    /// Reads `login:` in the rows of [`screen`] that are 10 high, and `0k` in others.
+    /// Reads the rows of [`screen`] by how high they are.
     struct Reads;
+
+    const LOGIN: u32 = 10;
+    const RUN: u32 = 20;
+    const PROMPT: u32 = 24;
 
     impl Eyes for Reads {
         fn find(&self, _: &RgbImage) -> Result<Vec<ocr::Area>, Error> {
-            unreachable!("one colour")
+            // Only needed for more than one colour.
+            Ok(vec![])
         }
 
         fn read(&self, lines: &[RgbImage]) -> Result<Vec<Read>, Error> {
             let read = |line: &RgbImage| {
-                let text = if line.height() < 14 { "login:" } else { "0k" };
+                // With a pixel above and below.
+                let text = match line.height() - 2 {
+                    LOGIN => "login:",
+                    RUN => "$ ./run",
+                    PROMPT => "$",
+                    _ => "0k",
+                };
                 let letters = (0..).zip(text.chars());
                 let letter = |(i, letter)| Letter {
                     letter,
@@ -359,13 +361,26 @@ mod tests {
 
     /// Black, with a block of 30 pixels at each of these places, so high.
     fn screen(blocks: &[(u32, u32, u32)]) -> Vec<u8> {
+        covered(blocks, None)
+    }
+
+    /// The same with an empty window over it, as X, Y, width and height.
+    fn covered(blocks: &[(u32, u32, u32)], window: Option<[u32; 4]>) -> Vec<u8> {
         let (width, height) = (320, 240);
         let yuy2 = (0..height).flat_map(|y| {
             (0..width).flat_map(move |x| {
                 let ink = blocks.iter().any(|&(left, top, high)| {
                     (left..left + 30).contains(&x) && (top..top + high).contains(&y)
                 });
-                [if ink { 235 } else { 16 }, 128]
+                let window = window.is_some_and(|[left, top, wide, high]| {
+                    (left..left + wide).contains(&x) && (top..top + high).contains(&y)
+                });
+                let brightness = match (window, ink) {
+                    (true, _) => 90,
+                    (false, true) => 235,
+                    (false, false) => 16,
+                };
+                [brightness, 128]
             })
         });
         let frame: Vec<u8> = yuy2.collect();
@@ -434,7 +449,7 @@ mod tests {
             |_| (),
         )
         .unwrap();
-        assert_eq!(seen.png, screens[1]);
+        assert_eq!(seen.png.as_ref(), Some(&screens[1]));
         let [found] = &seen.found[..] else {
             panic!("{:?}", seen.found);
         };
@@ -446,6 +461,7 @@ mod tests {
         let changed = Condition::Differs {
             png: screens[0].clone(),
             still_ms: 0,
+            whole: true,
         };
         assert_eq!(asked[1].condition, changed);
         assert!(asked[1].timeout_ms <= 10_000 && asked[1].keep == Keep::Picture);
@@ -502,6 +518,67 @@ mod tests {
     }
 
     #[test]
+    fn a_part_of_a_line_can_be_ignored() {
+        let png = screen(&[(20, 40, RUN)]);
+        let find = |text: &str, ignored: &str| {
+            let see = |_| Ok(gives(&png, Ended::Met));
+            let mut wait = first(&[], 0);
+            wait.ignored = vec![region(ignored)];
+            let seen = until(&Reads, &wanted(text), false, wait, see, |_| ()).unwrap();
+            seen.found.len()
+        };
+        // The letters of "$ ./run" are 10 pixels apart, from 17 on.
+        assert_eq!(find("run", "50,30,60,40"), 0);
+        assert_eq!(find("$", "50,30,60,40"), 1);
+        assert_eq!(
+            find("$", "30,30,80,40"),
+            1,
+            "also if it is most of the line"
+        );
+        assert_eq!(find("$", "10,30,100,40"), 0);
+    }
+
+    #[test]
+    fn a_text_is_waited_for_without_a_tolerance() {
+        let png = screen(&[(20, 40, RUN)]);
+        let asked = RefCell::new(Vec::new());
+        let see = |wait: Wait| {
+            asked.borrow_mut().push(wait);
+            let ended = match asked.borrow().len() {
+                1 => Ended::Met,
+                _ => Ended::Over { moved: vec![] },
+            };
+            Ok(gives(&png, ended))
+        };
+        let mut wait = first(&["0,0,100,100"], 10_000);
+        (wait.tolerance, wait.regions[0].tolerance) = (0.01, 0.02);
+        until(&Reads, &wanted("login:"), false, wait, see, |_| ()).unwrap();
+        for wait in asked.borrow().iter() {
+            assert_eq!((wait.tolerance, wait.regions[0].tolerance), (0.0, 0.0));
+        }
+        assert_eq!(asked.borrow().len(), 2);
+    }
+
+    #[test]
+    fn a_wait_without_a_picture_ends_when_the_time_is_over() {
+        let none = || Waited {
+            ended: Ended::Over { moved: vec![] },
+            last: None,
+            changed: vec![],
+        };
+        let wait = |mut given: Vec<Waited>| {
+            let see = |_| Ok(given.remove(0));
+            until(&Reads, &wanted("0k?"), false, first(&[], 9000), see, |_| ()).unwrap()
+        };
+        let seen = wait(vec![none()]);
+        assert_eq!((seen.found, seen.png, seen.nearest), (vec![], None, None));
+        // The one that was read last, if the signal is lost after that.
+        let png = screen(&[(20, 40, 16)]);
+        let seen = wait(vec![gives(&png, Ended::Met), none()]);
+        assert_eq!((seen.png, seen.nearest), (Some(png), Some("0k".into())));
+    }
+
+    #[test]
     fn the_time_is_over_also_if_the_picture_always_changes() {
         let png = screen(&[(20, 40, 16)]);
         let see = |_| Ok(gives(&png, Ended::Met));
@@ -514,7 +591,7 @@ mod tests {
             |_| (),
         )
         .unwrap();
-        assert_eq!((seen.found, seen.png), (vec![], png.clone()));
+        assert_eq!((seen.found, seen.png), (vec![], Some(png.clone())));
         let mut asked = 0;
         let see = |_| {
             asked += 1;
@@ -578,6 +655,61 @@ mod tests {
         let seen = new_in(&[before, scrolled, again]);
         let places: Vec<_> = seen.found.iter().map(|f| f.region.y / 10).collect();
         assert_eq!(places, [9], "{:?}", seen.found);
+    }
+
+    /// A console with these lines, the first at the top.
+    fn console(lines: &[u32]) -> Vec<u8> {
+        let places = (0..).zip(lines).map(|(i, high)| (20, 2 + i * 30, *high));
+        screen(&places.collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_new_text_is_found_in_a_full_console_that_repeats_itself() {
+        let output = [
+            LOGIN, RUN, 16, LOGIN, RUN, 16, LOGIN, RUN, 16, LOGIN, PROMPT,
+        ];
+        let seen = new_in(&[console(&output[..8]), console(&output[3..])]);
+        let places: Vec<_> = seen.found.iter().map(|f| f.region.y / 30).collect();
+        assert_eq!(places, [6], "{:?}", seen.before);
+    }
+
+    #[test]
+    fn an_old_text_is_not_new_in_a_full_console_that_repeats_itself() {
+        let run = [RUN, 16, 16, 16, 16, 16, LOGIN];
+        // All of the last run but its end.
+        let output = [run, run].concat();
+        let seen = new_in(&[console(&output[..8]), console(&output[5..13])]);
+        assert_eq!(seen.found, []);
+        assert_eq!(seen.before.len(), 1);
+    }
+
+    #[test]
+    fn a_text_that_moves_down_is_not_new() {
+        let log = [PROMPT, RUN, 16, LOGIN, 16, RUN];
+        let seen = new_in(&[console(&log[1..]), console(&log)]);
+        assert_eq!((seen.found.len(), seen.before.len()), (0, 1));
+    }
+
+    #[test]
+    fn a_text_that_was_covered_is_not_new() {
+        let text = [(20, 100, 10), (20, 130, 16), (20, 160, 16), (20, 190, 16)];
+        let window = covered(&text, Some([10, 80, 200, 60]));
+        let seen = new_in(&[screen(&text), window.clone(), screen(&text)]);
+        assert_eq!((seen.found.len(), seen.before.len()), (0, 1));
+        // Also if there is a new one below it after that.
+        let more = [&text[..], &[(20, 220, 10)]].concat();
+        let seen = new_in(&[screen(&text), window, screen(&more)]);
+        let places: Vec<_> = seen.found.iter().map(|f| f.region.y / 10).collect();
+        assert_eq!(places, [21], "{:?}", seen.found);
+    }
+
+    #[test]
+    fn a_text_that_only_the_reader_lost_is_not_new() {
+        // What is beside it makes the line higher, which reads as something else.
+        let text = [(20, 100, 10), (20, 130, 16)];
+        let beside = [text[0], (60, 98, 16), text[1]];
+        let seen = new_in(&[screen(&text), screen(&beside), screen(&text)]);
+        assert_eq!((seen.found.len(), seen.before.len()), (0, 1));
     }
 
     #[test]

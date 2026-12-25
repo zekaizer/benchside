@@ -19,6 +19,8 @@ const FEW_LINES: u32 = 120;
 const SAME: u8 = 8;
 /// Brightness from which a pixel belongs to a letter.
 const INK: u8 = 50;
+/// The same for one of its colours: red on dark blue is as bright as what is behind it.
+const INK_COLOUR: u8 = 80;
 /// More pixels in a row than any stroke has: an edge, a scroll bar or a bar.
 const STROKE: usize = 60;
 /// Less high than this is no line.
@@ -71,36 +73,71 @@ fn commonest(brightness: &[u8]) -> u8 {
 /// The lines of a picture that is [`plain`], cut where there is a wide gap.
 pub fn lines(picture: &RgbImage) -> Vec<Area> {
     let (width, height) = (picture.width() as usize, picture.height() as usize);
-    let ink = ink(picture);
-    let row = |y: usize| &ink[y * width..(y + 1) * width];
-    let amount: Vec<usize> = (0..height)
-        .map(|y| row(y).iter().filter(|i| **i).count())
-        .collect();
-    let bands = runs(&amount.iter().map(|&n| n > 0).collect::<Vec<_>>(), 2);
-    let distance = distance(&amount);
-    let lines = bands
-        .into_iter()
-        .filter(|band| band.len() >= LOW)
-        .flat_map(|band| cut(band, distance, &amount));
-    let pieces = lines.flat_map(|line| {
-        let columns: Vec<bool> = (0..width)
-            .map(|x| line.clone().any(|y| row(y)[x]))
-            .collect();
-        let pieces = runs(&columns, line.len() * 5 / 2);
-        pieces.into_iter().map(move |piece| {
-            Area::between(
-                (
-                    piece.start.saturating_sub(3) as u32,
-                    line.start.saturating_sub(1) as u32,
-                ),
-                (
-                    (piece.end + 3).min(width) as u32,
-                    (line.end + 1).min(height) as u32,
-                ),
-            )
-        })
-    });
-    pieces.collect()
+    let ink = ink(picture, true);
+    let row = |y: usize, across: &Range<usize>| &ink[y * width..][across.clone()];
+    let amount = |across: &Range<usize>, down: &Range<usize>| -> Vec<usize> {
+        let count = |y| row(y, across).iter().filter(|i| **i).count();
+        down.clone().map(count).collect()
+    };
+    let columns = |across: &Range<usize>, down: &Range<usize>, gap: usize| {
+        let has_ink = |x: usize| down.clone().any(|y| ink[y * width + x]);
+        let filled: Vec<bool> = across.clone().map(has_ink).collect();
+        moved(runs(&filled, gap), across.start)
+    };
+    let mut lines = Vec::new();
+    let all = (0..width, 0..height);
+    let mut parts = vec![(distance(&amount(&all.0, &all.1)), all)];
+    while let Some((distance_here, (across, down))) = parts.pop() {
+        let amount_here = amount(&across, &down);
+        let bands = |amount: &[usize]| {
+            let filled: Vec<bool> = amount.iter().map(|&n| n > 0).collect();
+            runs(&filled, 2)
+        };
+        for band in bands(&amount_here).into_iter().filter(|b| b.len() >= LOW) {
+            let cuts = moved(cut(band.clone(), distance_here, &amount_here), down.start);
+            let band = band.start + down.start..band.end + down.start;
+            // Lines that are side by side need not be at the same height.
+            let beside = columns(&across, &band, gap(band.len() / cuts.len()));
+            // The dot of an i is less high than a quarter.
+            let has_several = |column: &Range<usize>| {
+                let lines = bands(&amount(column, &band)).into_iter();
+                lines.filter(|l| l.len() * 4 >= band.len()).count() > 1
+            };
+            if beside.len() > 1 && (cuts.len() > 1 || beside.iter().any(has_several)) {
+                parts.extend(beside.into_iter().map(|column| {
+                    let own = distance(&amount(&column, &(0..height)));
+                    (own.or(distance_here), (column, band.clone()))
+                }));
+                continue;
+            }
+            for line in cuts {
+                let pieces = columns(&across, &line, gap(line.len())).into_iter();
+                lines.extend(pieces.map(|piece| {
+                    Area::between(
+                        (
+                            piece.start.saturating_sub(3) as u32,
+                            line.start.saturating_sub(1) as u32,
+                        ),
+                        (
+                            (piece.end + 3).min(width) as u32,
+                            (line.end + 1).min(height) as u32,
+                        ),
+                    )
+                }));
+            }
+        }
+    }
+    lines
+}
+
+fn moved(runs: Vec<Range<usize>>, by: usize) -> Vec<Range<usize>> {
+    let runs = runs.into_iter();
+    runs.map(|run| run.start + by..run.end + by).collect()
+}
+
+/// Pixels between two texts in a line that is so high.
+fn gap(high: usize) -> usize {
+    high * 5 / 2
 }
 
 /// The parts of `picture` with a console: on one colour, with rows and columns that
@@ -195,18 +232,21 @@ fn in_cells(part: &RgbImage) -> bool {
     if (same.count() as f64) < brightness.len() as f64 * PLAIN_LOW {
         return false;
     }
-    let (mut columns, mut rows) = (vec![0; width], vec![0; height]);
-    for (i, _) in ink(part).iter().enumerate().filter(|(_, ink)| **ink) {
-        columns[i % width] += 1;
-        rows[i / width] += 1;
-    }
-    let all: usize = rows.iter().sum();
-    let at_edges = |cell: usize| {
-        let at = |start: usize| columns.iter().skip(start).step_by(cell).sum::<usize>();
-        (0..cell).map(at).min().unwrap_or(0) * cell
-    };
-    let least = CELLS.map(at_edges).min().unwrap_or(all);
-    all > ENOUGH && (least as f64) < all as f64 * EDGES && distance(&rows).is_some()
+    [false, true].into_iter().any(|colours| {
+        let (mut columns, mut rows) = (vec![0; width], vec![0; height]);
+        let ink = ink(part, colours);
+        for (i, _) in ink.iter().enumerate().filter(|(_, ink)| **ink) {
+            columns[i % width] += 1;
+            rows[i / width] += 1;
+        }
+        let all: usize = rows.iter().sum();
+        let at_edges = |cell: usize| {
+            let at = |start: usize| columns.iter().skip(start).step_by(cell).sum::<usize>();
+            (0..cell).map(at).min().unwrap_or(0) * cell
+        };
+        let least = CELLS.map(at_edges).min().unwrap_or(all);
+        all > ENOUGH && (least as f64) < all as f64 * EDGES && distance(&rows).is_some()
+    })
 }
 
 /// All that hangs together with `start` in a picture that is `width` wide: around it, and
@@ -244,15 +284,23 @@ pub fn spread(
     found
 }
 
-/// The pixels that belong to letters.
-fn ink(picture: &RgbImage) -> Vec<bool> {
+/// The pixels that belong to letters, by their brightness or also by their `colours`.
+/// These run into what is beside a letter, as a picture has fewer of them than pixels.
+fn ink(picture: &RgbImage, colours: bool) -> Vec<bool> {
     let (width, height) = (picture.width() as usize, picture.height() as usize);
     let brightness = brightness(picture);
     let behind = commonest(&brightness);
-    let all: Vec<bool> = brightness
+    let mut all: Vec<bool> = brightness
         .iter()
         .map(|b| b.abs_diff(behind) > INK)
         .collect();
+    for colour in (0..3).filter(|_| colours) {
+        let values: Vec<u8> = picture.pixels().map(|p| p.0[colour]).collect();
+        let behind = commonest(&values);
+        for (ink, value) in all.iter_mut().zip(values) {
+            *ink |= value.abs_diff(behind) > INK_COLOUR;
+        }
+    }
     let mut ink = all.clone();
     let mut strike = |count: usize, length: usize, at: &dyn Fn(usize, usize) -> usize| {
         for i in 0..count {
@@ -379,6 +427,25 @@ pub mod tests {
     }
 
     #[test]
+    fn letters_as_bright_as_what_is_behind_them_are_found() {
+        let colours = [
+            ([255, 0, 0], [1, 36, 86]),
+            ([0, 0, 255], [0, 0, 0]),
+            ([197, 15, 31], [12, 12, 12]),
+        ];
+        for (letter, behind) in colours {
+            let mut picture = RgbImage::new(400, 200);
+            write(&mut picture, (4, 10), 12, 20);
+            write(&mut picture, (4, 30), 12, 5);
+            for pixel in picture.pixels_mut() {
+                pixel.0 = if *pixel == LETTER { letter } else { behind };
+            }
+            assert!(plain(&picture));
+            assert_eq!(lines(&picture).len(), 2, "{letter:?} on {behind:?}");
+        }
+    }
+
+    #[test]
     fn a_scroll_bar_or_an_edge_joins_no_lines() {
         let mut picture = RgbImage::new(400, 200);
         for line in 0..5 {
@@ -410,6 +477,23 @@ pub mod tests {
                 "{found:?}"
             );
         }
+    }
+
+    #[test]
+    fn columns_have_distances_of_their_own() {
+        let mut picture = RgbImage::new(600, 400);
+        let left: Vec<_> = (0..13).map(|line| (4, 10 + line * 28)).collect();
+        let right: Vec<_> = (0..17).map(|line| (300, 13 + line * 21)).collect();
+        for &at in left.iter().chain(&right) {
+            write(&mut picture, at, 14, 20);
+        }
+        assert!(plain(&picture));
+        let found = lines(&picture);
+        assert_eq!(found.len(), 30, "{found:?}");
+        for &at in left.iter().chain(&right) {
+            assert_eq!(inside(&found, text(at, 14, 20)), 1, "{at:?} in {found:?}");
+        }
+        assert!(found.iter().all(|a| a.height < 28), "{found:?}");
     }
 
     #[test]
@@ -467,6 +551,23 @@ pub mod tests {
         let window = Area::between((203, 51), (703, 381));
         assert_eq!(area.with(&window), window, "{area:?}");
         assert!(area.width > 490 && area.height > 320, "{area:?}");
+    }
+
+    #[test]
+    fn colours_that_run_into_the_gaps_hide_no_console() {
+        let mut picture = RgbImage::from_pixel(900, 600, image::Rgb([90; 3]));
+        let window = RgbImage::from_fn(500, 330, |x, y| {
+            let (line, letter) = (y / 20, x / 8);
+            let in_letter = matches!(y % 20, 0 | 5 | 11) && letter < 5 + line * 7 % 20;
+            image::Rgb(match x % 8 {
+                1..7 if in_letter => [240, 240, 60],
+                // Yellow takes the blue beside it away.
+                _ if in_letter => [0, 0, 50],
+                _ => [0, 0, 160],
+            })
+        });
+        image::imageops::replace(&mut picture, &window, 203, 51);
+        assert_eq!(consoles(&picture).len(), 1);
     }
 
     #[test]

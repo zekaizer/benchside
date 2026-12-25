@@ -457,7 +457,15 @@ fn wait(until: WaitFor, before: Parts, look: &Look) -> Result<Wait, String> {
             cropped = crop.crop;
             let still_ms = still.map_or(0, ms);
             let png = read(&png)?;
-            (Condition::Differs { png, still_ms }, parts)
+            let whole = false;
+            (
+                Condition::Differs {
+                    png,
+                    still_ms,
+                    whole,
+                },
+                parts,
+            )
         }
         WaitFor::Change { time, crop, parts } => {
             cropped = crop.crop;
@@ -515,6 +523,7 @@ fn not_read(seen: &reading::Seen) -> String {
     }
     match &seen.nearest {
         Some(line) => format!("it is not there. The line most like it: {line}"),
+        None if seen.png.is_none() => "there was no picture to read".into(),
         None => "it is not there: `benchside text` prints what is read".into(),
     }
 }
@@ -531,15 +540,16 @@ fn read_until(
         tell_beside(file.unwrap_or(Path::new("")), &numbers(&found.region))?;
         eprintln!("{}", read_as(found, wanted));
     }
-    if let Some(file) = file {
-        let part = match keep {
-            Keep::Part(region) => Some(region),
-            _ => None,
-        };
-        save(
-            file,
-            &reading::cut(&seen.png, part, look.shrink.unwrap_or(1))?,
-        )?;
+    let part = match keep {
+        Keep::Part(region) => Some(region),
+        _ => None,
+    };
+    match (file, &seen.png) {
+        (Some(file), Some(png)) => {
+            save(file, &reading::cut(png, part, look.shrink.unwrap_or(1))?)?;
+        }
+        (Some(file), None) => eprintln!("{} not written: there was no picture", file.display()),
+        (None, _) => {}
     }
     if seen.found.is_empty() {
         eprintln!("{}", not_read(seen));
@@ -948,9 +958,16 @@ mod tests {
                 found: vec![],
                 before: before.to_vec(),
                 nearest: nearest.map(String::from),
-                png: vec![],
+                png: Some(vec![]),
             })
         };
+        let nothing = reading::Seen {
+            found: vec![],
+            before: vec![],
+            nearest: None,
+            png: None,
+        };
+        assert_eq!(not_read(&nothing), "there was no picture to read");
         assert_eq!(
             seen(&[found("passed")], Some("12 passed, 0 failed")),
             "it is only where it was when the wait began: 1,2,3,4"

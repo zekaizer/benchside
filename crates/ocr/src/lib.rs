@@ -6,9 +6,9 @@ mod models;
 mod page;
 mod search;
 
-pub use image::RgbImage;
+pub use image::{Rgb, RgbImage};
 pub use models::{Error, FILES, File, Models, Script};
-pub use page::{Eyes, Letter, Looked, Page, Piece, Read, Steps, rows, text};
+pub use page::{ALIKE, Eyes, Letter, Looked, Page, Piece, Read, Steps, rows, text};
 pub use search::{Found, Wanted};
 
 /// Pixels, from the top left corner of the picture.
@@ -21,11 +21,11 @@ pub struct Area {
 }
 
 impl Area {
-    fn right(&self) -> u32 {
+    pub fn right(&self) -> u32 {
         self.x + self.width
     }
 
-    fn bottom(&self) -> u32 {
+    pub fn bottom(&self) -> u32 {
         self.y + self.height
     }
 
@@ -39,7 +39,7 @@ impl Area {
         }
     }
 
-    fn touches(&self, other: &Area) -> bool {
+    pub fn touches(&self, other: &Area) -> bool {
         self.x < other.right()
             && other.x < self.right()
             && self.y < other.bottom()

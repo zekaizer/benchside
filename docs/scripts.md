@@ -136,6 +136,11 @@ wait, so use it for what takes longer:
 ./benchside wait text done --new --timeout 5m
 ```
 
+A text that a window or a menu covered for a while is not new after that. One that was
+erased or overwritten is, when it comes again. Output that repeats itself can be mistaken
+if nearly a whole screen of it comes between two readings: then wait for something that
+is different each time, such as a number (`echo done 7`).
+
 A text that comes and goes while a picture is being read is missed; `--region` makes the
 reading shorter. A label that goes over two lines is not found: wait for one of its
 lines. `text --json`
@@ -143,7 +148,8 @@ has the place of every piece of text, and how sure it is.
 
 What is read is a guess: 0 and O, or 1, l and I, are easily mixed up, and spaces get lost.
 `wait text` takes them as the same, leaves out spaces and upper or lower case, and takes
-what is nearly as likely as what was read, so one other letter may be in it. It also
+what is nearly as likely as what was read, so one other letter may be in it. It is
+stricter within words: `ok` is not in `to keep`, nor `100` in `Looking`. It also
 finds a backslash on Korean Windows, which draws a ₩ that `text` prints as W or #.
 Do not rely on a number that `text` prints without looking at the picture.
 

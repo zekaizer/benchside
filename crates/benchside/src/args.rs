@@ -356,16 +356,19 @@ pub enum WaitFor {
     ///
     /// It is read with the models that `ocr install` installs. Spaces do not count, nor
     /// do upper and lower case and what is easily mixed up, such as 0 and O or 1, l and
-    /// I. A label that goes over two lines is not found: wait for one of its lines.
+    /// I. This is stricter within words: `ok` is not in `to keep`, nor 100 in `Looking`.
+    /// A label that goes over two lines is not found: wait for one of its lines.
     ///
     /// A text that comes and goes while a picture is being read is missed: reading takes
     /// up to some seconds, and then goes on with the picture of that moment. --region
     /// makes it faster, as only what changes there is read again.
+    /// --tolerance does not count, as a text is few of the pixels.
     Text {
         #[arg(value_parser = wanted)]
         text: ocr::Wanted,
         /// Only if it was not there when the wait began, also if it has scrolled since
         ///
+        /// Nor is it new if something covered it for a while; if it was erased, it is.
         /// What comes in the first half second counts as there before, as a line that
         /// was typed may take that long to show. If the time is over, the standard
         /// error tells where such a text is.

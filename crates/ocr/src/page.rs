@@ -64,7 +64,7 @@ pub trait Eyes {
 }
 
 /// Steps per channel that a pixel may change by itself.
-const ALIKE: u8 = 8;
+pub const ALIKE: u8 = 8;
 /// Around a part in which text is looked for, so that its edges are seen.
 const MARGIN: u32 = 16;
 
@@ -159,11 +159,12 @@ impl Page {
         let mut parts: Vec<Area> = Vec::new();
         for part in changed {
             let mut part = *part;
-            while let Some(more) = before().find(|a| a.touches(&part) && part.with(a) != part) {
+            loop {
+                let line = || before().find(|a| a.touches(&part) && part.with(a) != part);
+                let other = parts.iter().position(|p| p.touches(&part));
+                let more = other.map(|i| parts.swap_remove(i)).or_else(line);
+                let Some(more) = more else { break };
                 part = part.with(&more);
-            }
-            while let Some(i) = parts.iter().position(|p| p.touches(&part)) {
-                part = part.with(&parts.swap_remove(i));
             }
             parts.push(part);
         }
@@ -367,6 +368,20 @@ pub mod tests {
         assert!(looked[0].0 % 32 == 0 && looked[0].1 % 32 == 0, "{looked:?}");
         let gone = [Area::between((10, 100), (50, 112))];
         page.look(&eyes, desktop(0, 9), &gone).unwrap();
+        assert_eq!(texts(&page), ["9"]);
+    }
+
+    #[test]
+    fn a_line_between_parts_that_changed_is_not_lost() {
+        let (eyes, mut page) = (Counting::default(), Page::default());
+        page.look(&eyes, desktop(9, 0), &[]).unwrap();
+        assert_eq!(texts(&page), ["9"]);
+        // It is beside each of them, but in the part that they make together.
+        let changed = [
+            Area::between((0, 60), (20, 98)),
+            Area::between((2, 90), (6, 130)),
+        ];
+        page.look(&eyes, desktop(9, 0), &changed).unwrap();
         assert_eq!(texts(&page), ["9"]);
     }
 
