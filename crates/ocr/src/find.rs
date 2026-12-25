@@ -74,35 +74,70 @@ fn commonest(brightness: &[u8]) -> u8 {
 pub fn lines(picture: &RgbImage) -> Vec<Area> {
     let (width, height) = (picture.width() as usize, picture.height() as usize);
     let ink = ink(picture, true);
-    let row = |y: usize| &ink[y * width..(y + 1) * width];
-    let amount: Vec<usize> = (0..height)
-        .map(|y| row(y).iter().filter(|i| **i).count())
-        .collect();
-    let bands = runs(&amount.iter().map(|&n| n > 0).collect::<Vec<_>>(), 2);
-    let distance = distance(&amount);
-    let lines = bands
-        .into_iter()
-        .filter(|band| band.len() >= LOW)
-        .flat_map(|band| cut(band, distance, &amount));
-    let pieces = lines.flat_map(|line| {
-        let columns: Vec<bool> = (0..width)
-            .map(|x| line.clone().any(|y| row(y)[x]))
-            .collect();
-        let pieces = runs(&columns, line.len() * 5 / 2);
-        pieces.into_iter().map(move |piece| {
-            Area::between(
-                (
-                    piece.start.saturating_sub(3) as u32,
-                    line.start.saturating_sub(1) as u32,
-                ),
-                (
-                    (piece.end + 3).min(width) as u32,
-                    (line.end + 1).min(height) as u32,
-                ),
-            )
-        })
-    });
-    pieces.collect()
+    let row = |y: usize, across: &Range<usize>| &ink[y * width..][across.clone()];
+    let amount = |across: &Range<usize>, down: &Range<usize>| -> Vec<usize> {
+        let count = |y| row(y, across).iter().filter(|i| **i).count();
+        down.clone().map(count).collect()
+    };
+    let columns = |across: &Range<usize>, down: &Range<usize>, gap: usize| {
+        let has_ink = |x: usize| down.clone().any(|y| ink[y * width + x]);
+        let filled: Vec<bool> = across.clone().map(has_ink).collect();
+        moved(runs(&filled, gap), across.start)
+    };
+    let mut lines = Vec::new();
+    let all = (0..width, 0..height);
+    let mut parts = vec![(distance(&amount(&all.0, &all.1)), all)];
+    while let Some((distance_here, (across, down))) = parts.pop() {
+        let amount_here = amount(&across, &down);
+        let bands = |amount: &[usize]| {
+            let filled: Vec<bool> = amount.iter().map(|&n| n > 0).collect();
+            runs(&filled, 2)
+        };
+        for band in bands(&amount_here).into_iter().filter(|b| b.len() >= LOW) {
+            let cuts = moved(cut(band.clone(), distance_here, &amount_here), down.start);
+            let band = band.start + down.start..band.end + down.start;
+            // Lines that are side by side need not be at the same height.
+            let beside = columns(&across, &band, gap(band.len() / cuts.len()));
+            // The dot of an i is less high than a quarter.
+            let has_several = |column: &Range<usize>| {
+                let lines = bands(&amount(column, &band)).into_iter();
+                lines.filter(|l| l.len() * 4 >= band.len()).count() > 1
+            };
+            if beside.len() > 1 && (cuts.len() > 1 || beside.iter().any(has_several)) {
+                parts.extend(beside.into_iter().map(|column| {
+                    let own = distance(&amount(&column, &(0..height)));
+                    (own.or(distance_here), (column, band.clone()))
+                }));
+                continue;
+            }
+            for line in cuts {
+                let pieces = columns(&across, &line, gap(line.len())).into_iter();
+                lines.extend(pieces.map(|piece| {
+                    Area::between(
+                        (
+                            piece.start.saturating_sub(3) as u32,
+                            line.start.saturating_sub(1) as u32,
+                        ),
+                        (
+                            (piece.end + 3).min(width) as u32,
+                            (line.end + 1).min(height) as u32,
+                        ),
+                    )
+                }));
+            }
+        }
+    }
+    lines
+}
+
+fn moved(runs: Vec<Range<usize>>, by: usize) -> Vec<Range<usize>> {
+    let runs = runs.into_iter();
+    runs.map(|run| run.start + by..run.end + by).collect()
+}
+
+/// Pixels between two texts in a line that is so high.
+fn gap(high: usize) -> usize {
+    high * 5 / 2
 }
 
 /// The parts of `picture` with a console: on one colour, with rows and columns that
@@ -442,6 +477,23 @@ pub mod tests {
                 "{found:?}"
             );
         }
+    }
+
+    #[test]
+    fn columns_have_distances_of_their_own() {
+        let mut picture = RgbImage::new(600, 400);
+        let left: Vec<_> = (0..13).map(|line| (4, 10 + line * 28)).collect();
+        let right: Vec<_> = (0..17).map(|line| (300, 13 + line * 21)).collect();
+        for &at in left.iter().chain(&right) {
+            write(&mut picture, at, 14, 20);
+        }
+        assert!(plain(&picture));
+        let found = lines(&picture);
+        assert_eq!(found.len(), 30, "{found:?}");
+        for &at in left.iter().chain(&right) {
+            assert_eq!(inside(&found, text(at, 14, 20)), 1, "{at:?} in {found:?}");
+        }
+        assert!(found.iter().all(|a| a.height < 28), "{found:?}");
     }
 
     #[test]
