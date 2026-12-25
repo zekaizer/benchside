@@ -57,8 +57,8 @@ pub struct Seen {
     pub before: Vec<Found>,
     /// The line most like it, if nothing was found.
     pub nearest: Option<String>,
-    /// The last picture that was read.
-    pub png: Vec<u8>,
+    /// The last picture, if there was one.
+    pub png: Option<Vec<u8>>,
 }
 
 impl Pages {
@@ -249,16 +249,21 @@ pub fn until(
     };
     loop {
         let waited = see(wait.clone())?;
-        let last = waited.last.ok_or("the owner gave no picture")?;
         if waited.ended != Ended::Met {
             tell(waited_for(false, pictures));
+            // Without a signal by now, it is the one that was read last.
+            let read = match wait.condition {
+                Condition::Differs { png, .. } => Some(png),
+                _ => None,
+            };
             return Ok(Seen {
                 found: vec![],
                 before: old.map_or(vec![], |old| old.seen()),
                 nearest: wanted.nearest(&pieces),
-                png: last.png,
+                png: waited.last.map(|last| last.png).or(read),
             });
         }
+        let last = waited.last.ok_or("the owner gave no picture")?;
         // The first time everything is new, whatever it says.
         let picture = pages.look(eyes, &last.png, &waited.changed)?;
         tell(pages.told(pictures == 0));
@@ -285,7 +290,7 @@ pub fn until(
                 found,
                 before: old.map_or(vec![], |old| old.seen()),
                 nearest,
-                png: last.png,
+                png: Some(last.png),
             });
         }
         wait.timeout_ms = left.as_millis() as u64;
@@ -443,7 +448,7 @@ mod tests {
             |_| (),
         )
         .unwrap();
-        assert_eq!(seen.png, screens[1]);
+        assert_eq!(seen.png.as_ref(), Some(&screens[1]));
         let [found] = &seen.found[..] else {
             panic!("{:?}", seen.found);
         };
@@ -553,6 +558,25 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_without_a_picture_ends_when_the_time_is_over() {
+        let none = || Waited {
+            ended: Ended::Over { moved: vec![] },
+            last: None,
+            changed: vec![],
+        };
+        let wait = |mut given: Vec<Waited>| {
+            let see = |_| Ok(given.remove(0));
+            until(&Reads, &wanted("0k?"), false, first(&[], 9000), see, |_| ()).unwrap()
+        };
+        let seen = wait(vec![none()]);
+        assert_eq!((seen.found, seen.png, seen.nearest), (vec![], None, None));
+        // The one that was read last, if the signal is lost after that.
+        let png = screen(&[(20, 40, 16)]);
+        let seen = wait(vec![gives(&png, Ended::Met), none()]);
+        assert_eq!((seen.png, seen.nearest), (Some(png), Some("0k".into())));
+    }
+
+    #[test]
     fn the_time_is_over_also_if_the_picture_always_changes() {
         let png = screen(&[(20, 40, 16)]);
         let see = |_| Ok(gives(&png, Ended::Met));
@@ -565,7 +589,7 @@ mod tests {
             |_| (),
         )
         .unwrap();
-        assert_eq!((seen.found, seen.png), (vec![], png.clone()));
+        assert_eq!((seen.found, seen.png), (vec![], Some(png.clone())));
         let mut asked = 0;
         let see = |_| {
             asked += 1;
