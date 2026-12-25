@@ -221,17 +221,22 @@ fn within((width, height): (u32, u32), region: Option<Region>) -> Result<Area, S
 /// Read the target's picture, and again when it changes, until `wanted` is in it or the
 /// time of `first` is over. `see` carries out a wait at the owner; `first` is one that
 /// ends once there is a picture, and gives all of it. `new`: what is in the first picture
-/// does not count. `tell` gets what is for the diagnostic values.
+/// does not count. No tolerance counts either. `tell` gets what is for the diagnostic values.
 pub fn until(
     eyes: &impl Eyes,
     wanted: &Wanted,
     new: bool,
-    first: Wait,
+    mut first: Wait,
     mut see: impl FnMut(Wait) -> Result<Waited, String>,
     mut tell: impl FnMut(Reading),
 ) -> Result<Seen, String> {
     let begun = Instant::now();
     let timeout = Duration::from_millis(first.timeout_ms);
+    // A text is few of the pixels.
+    first.tolerance = 0.0;
+    for watched in &mut first.regions {
+        watched.tolerance = 0.0;
+    }
     let regions: Vec<Region> = first.regions.iter().map(|r| r.region).collect();
     let mut pages = Pages::new(&regions, &first.ignored);
     let (mut pieces, mut old) = (Vec::new(), None::<Old>);
@@ -524,6 +529,27 @@ mod tests {
             "also if it is most of the line"
         );
         assert_eq!(find("$", "10,30,100,40"), 0);
+    }
+
+    #[test]
+    fn a_text_is_waited_for_without_a_tolerance() {
+        let png = screen(&[(20, 40, RUN)]);
+        let asked = RefCell::new(Vec::new());
+        let see = |wait: Wait| {
+            asked.borrow_mut().push(wait);
+            let ended = match asked.borrow().len() {
+                1 => Ended::Met,
+                _ => Ended::Over { moved: vec![] },
+            };
+            Ok(gives(&png, ended))
+        };
+        let mut wait = first(&["0,0,100,100"], 10_000);
+        (wait.tolerance, wait.regions[0].tolerance) = (0.01, 0.02);
+        until(&Reads, &wanted("login:"), false, wait, see, |_| ()).unwrap();
+        for wait in asked.borrow().iter() {
+            assert_eq!((wait.tolerance, wait.regions[0].tolerance), (0.0, 0.0));
+        }
+        assert_eq!(asked.borrow().len(), 2);
     }
 
     #[test]

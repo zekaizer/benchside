@@ -361,6 +361,7 @@ pub enum WaitFor {
     /// A text that comes and goes while a picture is being read is missed: reading takes
     /// up to some seconds, and then goes on with the picture of that moment. --region
     /// makes it faster, as only what changes there is read again.
+    /// --tolerance does not count, as a text is few of the pixels.
     Text {
         #[arg(value_parser = wanted)]
         text: ocr::Wanted,
