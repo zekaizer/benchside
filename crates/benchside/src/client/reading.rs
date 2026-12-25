@@ -1,6 +1,8 @@
 //! Reads the text in pictures of the target (ADR 0006). The owner gives the pictures and
 //! tells when they change.
 
+use std::cmp::Reverse;
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use device::bars::Area;
@@ -283,6 +285,20 @@ fn near(before: u32, now: u32, up: i64) -> bool {
     (i64::from(before) - i64::from(now) - up).abs() <= 4
 }
 
+/// Fewer lines at the same distance as before can be so by chance.
+const ENOUGH: usize = 3;
+
+/// How far the text of a window may have moved.
+#[derive(Clone, Copy)]
+struct Move {
+    /// In pixels; less than 0 is down.
+    up: i64,
+    /// The lines that are where they were before it.
+    agree: usize,
+    /// Those that have come between or in the place of others.
+    against: usize,
+}
+
 /// How far the text at `place` in `now` has moved up since `before`, by the lines that
 /// begin where its line begins: those of the same window.
 fn scrolled(before: &[Piece], now: &[Piece], place: &Region) -> i64 {
@@ -290,25 +306,46 @@ fn scrolled(before: &[Piece], now: &[Piece], place: &Region) -> i64 {
     let Some(line) = now.iter().find(|p| p.area.holds(middle)) else {
         return 0;
     };
-    let beside = |p: &&Piece| near(p.area.x, line.area.x, 0);
-    let moves: Vec<i64> = now
+    // Their middles and heights, from the top to the bottom.
+    let column = |pieces: &[Piece]| -> Vec<(i64, i64, String)> {
+        let beside = pieces.iter().filter(|p| near(p.area.x, line.area.x, 0));
+        let line = |p: &Piece| (p.area.middle().1.into(), p.area.height.into(), p.text());
+        let mut lines: Vec<_> = beside.map(line).collect();
+        lines.sort();
+        lines
+    };
+    let (before, now) = (column(before), column(now));
+    let (from, to) = (
+        before.first().map_or(0, |b| b.0),
+        before.last().map_or(0, |b| b.0),
+    );
+    let judge = |up: i64| {
+        let (mut agree, mut against) = (0, 0);
+        for (y, high, text) in &now {
+            let there = |(was, h, _): &&(i64, i64, String)| (was - y - up).abs() * 2 < *h.min(high);
+            match before.iter().find(there) {
+                Some((.., was)) if was == text => agree += 1,
+                // Above the first line and below the last one there is room for more.
+                None if !(from..=to).contains(&(y + up)) => {}
+                _ => against += 1,
+            }
+        }
+        Move { up, agree, against }
+    };
+    let mut distances = BTreeSet::from([0]);
+    for (y, _, text) in &now {
+        let same = before.iter().filter(|(.., was)| was == text);
+        distances.extend(same.map(|(was, ..)| was - y));
+    }
+    let moves: Vec<Move> = distances.into_iter().map(judge).collect();
+    // Output that repeats itself agrees with several: it is the one that the least speaks
+    // against, and rather up than down, as new lines come at the lower end.
+    let sure = moves
         .iter()
-        .filter(beside)
-        .flat_map(|now| {
-            let same = before
-                .iter()
-                .filter(beside)
-                .filter(|b| b.text() == now.text());
-            same.map(|b| i64::from(b.area.y) - i64::from(now.area.y))
-        })
-        .collect();
-    let agree = |up: i64| moves.iter().filter(|m| (*m - up).abs() <= 4).count();
-    // The shortest one if several explain as many lines.
-    let best = moves
-        .iter()
-        .copied()
-        .max_by_key(|&up| (agree(up), -up.abs()));
-    best.unwrap_or(0)
+        .filter(|m| m.agree >= ENOUGH && m.agree > m.against);
+    let sure = sure.min_by_key(|m| (m.against, m.up < 0, Reverse(m.agree), m.up.abs()));
+    let likely = |m: &&Move| (m.agree as i64 - m.against as i64, m.up >= 0, -m.up.abs());
+    sure.or(moves.iter().max_by_key(likely)).map_or(0, |m| m.up)
 }
 
 /// A part of `png`, this many times smaller.
@@ -331,8 +368,12 @@ mod tests {
 
     use super::*;
 
-    /// Reads `login:` in the rows of [`screen`] that are 10 high, and `0k` in others.
+    /// Reads the rows of [`screen`] by how high they are.
     struct Reads;
+
+    const LOGIN: u32 = 10;
+    const RUN: u32 = 20;
+    const PROMPT: u32 = 24;
 
     impl Eyes for Reads {
         fn find(&self, _: &RgbImage) -> Result<Vec<ocr::Area>, Error> {
@@ -341,7 +382,13 @@ mod tests {
 
         fn read(&self, lines: &[RgbImage]) -> Result<Vec<Read>, Error> {
             let read = |line: &RgbImage| {
-                let text = if line.height() < 14 { "login:" } else { "0k" };
+                // With a pixel above and below.
+                let text = match line.height() - 2 {
+                    LOGIN => "login:",
+                    RUN => "$ ./run",
+                    PROMPT => "$",
+                    _ => "0k",
+                };
                 let letters = (0..).zip(text.chars());
                 let letter = |(i, letter)| Letter {
                     letter,
@@ -578,6 +625,39 @@ mod tests {
         let seen = new_in(&[before, scrolled, again]);
         let places: Vec<_> = seen.found.iter().map(|f| f.region.y / 10).collect();
         assert_eq!(places, [9], "{:?}", seen.found);
+    }
+
+    /// A console with these lines, the first at the top.
+    fn console(lines: &[u32]) -> Vec<u8> {
+        let places = (0..).zip(lines).map(|(i, high)| (20, 2 + i * 30, *high));
+        screen(&places.collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_new_text_is_found_in_a_full_console_that_repeats_itself() {
+        let output = [
+            LOGIN, RUN, 16, LOGIN, RUN, 16, LOGIN, RUN, 16, LOGIN, PROMPT,
+        ];
+        let seen = new_in(&[console(&output[..8]), console(&output[3..])]);
+        let places: Vec<_> = seen.found.iter().map(|f| f.region.y / 30).collect();
+        assert_eq!(places, [6], "{:?}", seen.before);
+    }
+
+    #[test]
+    fn an_old_text_is_not_new_in_a_full_console_that_repeats_itself() {
+        let run = [RUN, 16, 16, 16, 16, 16, LOGIN];
+        // All of the last run but its end.
+        let output = [run, run].concat();
+        let seen = new_in(&[console(&output[..8]), console(&output[5..13])]);
+        assert_eq!(seen.found, []);
+        assert_eq!(seen.before.len(), 1);
+    }
+
+    #[test]
+    fn a_text_that_moves_down_is_not_new() {
+        let log = [PROMPT, RUN, 16, LOGIN, 16, RUN];
+        let seen = new_in(&[console(&log[1..]), console(&log)]);
+        assert_eq!((seen.found.len(), seen.before.len()), (0, 1));
     }
 
     #[test]
