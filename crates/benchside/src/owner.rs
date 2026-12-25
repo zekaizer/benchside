@@ -295,13 +295,8 @@ impl ipc::Owner for Owner {
         let then = then
             .map(|wait| self.prepare(&wait, shown(&live.input)))
             .transpose()?;
-        let releases = releases(&actions);
         let sent = live.input.send(actions).wait_unless(gone);
-        sent.map_err(|e| {
-            // What was pressed before the failure must not stay down.
-            let _ = live.input.send(releases).wait();
-            e.to_string()
-        })?;
+        sent.map_err(|e| e.to_string())?;
         let placed = steps.iter().any(|s| matches!(s, Step::MoveTo { .. }));
         Ok(Acted {
             picture: placed.then(|| region_of(picture)),
@@ -316,11 +311,8 @@ impl ipc::Owner for Owner {
         let then = then
             .map(|wait| self.prepare(&wait, shown(&input)))
             .transpose()?;
-        input.send(strokes).wait_unless(gone).map_err(|e| {
-            let undo = [Action::ReleaseAll, Action::CapsLockBack];
-            let _ = input.send(undo).wait();
-            e.to_string()
-        })?;
+        let typed = input.send(strokes).wait_unless(gone);
+        typed.map_err(|e| e.to_string())?;
         Ok(Acted {
             picture: None,
             waited: self.finish_after(then, gone)?,
@@ -535,19 +527,6 @@ fn action(step: Step, picture: Area) -> Option<Action> {
     })
 }
 
-/// The actions that let go of something.
-fn releases(actions: &[Action]) -> Vec<Action> {
-    let lets_go = |a: &&Action| {
-        matches!(
-            a,
-            Action::Key { down: false, .. }
-                | Action::Button { down: false, .. }
-                | Action::ReleaseAll
-        )
-    };
-    actions.iter().filter(lets_go).copied().collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -671,18 +650,5 @@ mod tests {
             ..PictureSettings::UNCHANGED
         };
         assert_eq!(changed(before, reset), expected);
-    }
-
-    #[test]
-    fn a_failed_request_lets_go_of_what_it_pressed() {
-        let key = |usage, down| Action::Key { usage, down };
-        let button = |down| Action::Button {
-            button: Button::Left,
-            down,
-        };
-        let actions = [key(4, true), button(true), button(false), key(4, false)];
-        assert_eq!(releases(&actions), [button(false), key(4, false)]);
-        // Held on purpose: what was pressed stays as it is.
-        assert_eq!(releases(&[key(4, true)]), []);
     }
 }

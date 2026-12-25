@@ -173,8 +173,7 @@ fn type_all(
             return News::Stopped { typed, total };
         }
         if let Err(why) = send(stroke) {
-            // Half of a stroke may have arrived.
-            let _ = send(vec![Action::ReleaseAll, Action::CapsLockBack]);
+            let _ = send(vec![Action::CapsLockBack]);
             return News::Failed(why);
         }
         progress.typed.store(typed + 1, Ordering::Relaxed);
@@ -214,7 +213,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_ends_the_text_and_lets_go_of_every_key() {
+    fn a_failure_ends_the_text() {
         let mut sent = Vec::new();
         let strokes = text::strokes("abcd").unwrap();
         let news = type_all(strokes, &Progress::default(), |actions| {
@@ -226,7 +225,7 @@ mod tests {
         });
         assert_eq!(news, News::Failed("refused".into()));
         assert_eq!(sent.len(), 3);
-        assert_eq!(sent[2], [Action::ReleaseAll, Action::CapsLockBack]);
+        assert_eq!(sent[2], [Action::CapsLockBack]);
     }
 
     #[test]

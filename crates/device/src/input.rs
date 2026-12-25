@@ -25,6 +25,8 @@ const INFO_EVERY: Duration = Duration::from_secs(1);
 const LOCK_SHOWS: Duration = Duration::from_millis(50);
 /// The longest wait for the target to turn Caps Lock on or off.
 const LOCK_WAIT: Duration = Duration::from_secs(1);
+/// How soon [`Worker::settle`] is tried again.
+const TELL_AGAIN: Duration = Duration::from_millis(50);
 /// Unanswered questions in a row that end the connection.
 const MAX_SILENCE: u32 = 3;
 /// The wait after the chip was not found or lost.
@@ -60,9 +62,11 @@ pub enum Action {
     /// Let go of every key and button.
     ReleaseAll,
     /// If the target's Caps Lock is on, turn it off until [`Action::CapsLockBack`].
-    /// [`Error::CapsLock`] if the target does not do so.
+    /// [`Error::CapsLock`] if the target does not do so. A request that fails
+    /// takes this back.
     CapsLockOff,
-    /// Turn Caps Lock on again if [`Action::CapsLockOff`] turned it off.
+    /// Turn Caps Lock on again if [`Action::CapsLockOff`] turned it off and no
+    /// other text needs it off. Done also by a request that fails before this.
     CapsLockBack,
 }
 
@@ -140,8 +144,9 @@ impl Default for Link {
 }
 
 impl Link {
+    /// Once this is false, what was sent before it was switched is in the queue.
     fn is_on(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.load(Ordering::Acquire)
     }
 }
 
@@ -205,7 +210,8 @@ type Answer = Sender<Result<(), Error>>;
 
 /// The [`Link`] was switched, or is to be made anew.
 struct Switch {
-    anew: bool,
+    /// The connection there is now ends.
+    ends: bool,
     /// Once that is done.
     answer: Answer,
 }
@@ -234,7 +240,8 @@ pub struct Running {
 
 impl Input {
     /// Carry out `actions` in order, with no other input between them, up to
-    /// the first that fails. Waiting for the reply is optional.
+    /// the first that fails. What they press is let go of then, also before any
+    /// other input. Waiting for the reply is optional.
     pub fn send(&self, actions: impl Into<Vec<Action>>) -> Reply {
         let (answer, result) = mpsc::channel();
         let unwanted = Arc::new(AtomicBool::new(false));
@@ -278,9 +285,10 @@ impl Input {
     }
 
     fn switch(&self, on: bool, anew: bool) -> Reply {
-        self.shared.link.0.store(on, Ordering::Relaxed);
+        self.shared.link.0.store(on, Ordering::Release);
         let (answer, result) = mpsc::channel();
-        let _ = self.queue.send(Message::Switched(Switch { anew, answer }));
+        let ends = anew || !on;
+        let _ = self.queue.send(Message::Switched(Switch { ends, answer }));
         Reply {
             result,
             unwanted: Arc::default(),
@@ -360,9 +368,14 @@ impl Worker {
     fn run<T: Transport>(self, mut connect: impl FnMut() -> Result<Chip<T>, String>) {
         let mut asked = None;
         let mut let_go: Option<Instant> = None;
+        let mut held = Held::default();
         loop {
             let next = if self.shared.link.is_on() {
-                match connect().and_then(|mut chip| self.serve(&mut chip, &mut asked)) {
+                let served = connect().and_then(|mut chip| {
+                    held = held.anew();
+                    self.serve(&mut chip, &mut asked, &mut held)
+                });
+                match served {
                     Ok(next) => {
                         let_go = Some(Instant::now());
                         next
@@ -401,24 +414,33 @@ impl Worker {
         &self,
         chip: &mut Chip<T>,
         asked: &mut Option<Answer>,
+        held: &mut Held,
     ) -> Result<Next, String> {
-        self.ask(chip).map_err(|e| e.to_string())?;
+        let info = self.info(chip).map_err(|e| e.to_string())?;
+        self.settle_awake(chip, held, info)?;
+        self.set(State::Ready(info));
         answer(asked.take(), Ok(()));
         let mut ask_at = Instant::now() + INFO_EVERY;
         let mut silence = 0;
-        let mut held = Held::default();
         loop {
             let left = ask_at.saturating_duration_since(Instant::now());
             let mut switch = None;
+            // The message for it comes in its turn, but not if it was switched
+            // through the input of an earlier stream.
+            let mut off = !self.shared.link.is_on();
             match self.inbox.recv_timeout(left) {
                 Ok(first) => {
+                    off = false;
                     let requests;
                     (requests, switch) = self.queued(first);
                     for request in requests {
-                        let (result, lost) = self.perform(chip, &mut held, &request);
+                        let (result, lost) = self.perform(chip, held, &request);
                         request.answer(&result);
                         if request.actions.iter().any(is_lock) {
                             ask_at = ask_at.min(Instant::now() + LOCK_SHOWS);
+                        }
+                        if held.unsure || held.owes_caps_lock() {
+                            ask_at = ask_at.min(Instant::now() + TELL_AGAIN);
                         }
                         if let Some(why) = lost {
                             let asked = switch.map(|s| s.answer);
@@ -430,12 +452,14 @@ impl Worker {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Ok(Next::End),
             }
-            let (anew, switched) = switch.map_or((false, None), |s| (s.anew, Some(s.answer)));
-            if self.closing() || !self.shared.link.is_on() || anew {
-                for report in held.apply(Action::ReleaseAll).unwrap_or_default() {
-                    let _ = chip.send(report);
+            let (ends, switched) = switch.map_or((off, None), |s| (s.ends, Some(s.answer)));
+            if self.closing() || ends {
+                let awake = self.shared.state.lock().unwrap().reaches_target();
+                if awake || held.is_anything_down() {
+                    held.apply_later(Action::ReleaseAll);
+                    held.texts = 0;
+                    let _ = (0..MAX_SILENCE).any(|_| self.settle(chip, held).is_ok());
                 }
-                let _ = self.carry_out(chip, &mut held, Action::CapsLockBack);
                 return Ok(match self.closing() {
                     true => Next::End,
                     false => Next::Follow(switched),
@@ -445,7 +469,10 @@ impl Worker {
             if Instant::now() >= ask_at {
                 ask_at = Instant::now() + INFO_EVERY;
                 match self.ask(chip) {
-                    Ok(_) => silence = 0,
+                    Ok(info) => {
+                        silence = 0;
+                        self.settle_awake(chip, held, info)?;
+                    }
                     Err(e @ ch9329::Error::Transport(_)) => return Err(e.to_string()),
                     Err(e) => {
                         silence += 1;
@@ -460,11 +487,15 @@ impl Worker {
 
     /// Ask the chip about the target.
     fn ask<T: Transport>(&self, chip: &mut Chip<T>) -> Result<Info, ch9329::Error> {
-        let info = chip.info();
-        self.count(chip);
-        let info = info?;
+        let info = self.info(chip)?;
         self.set(State::Ready(info));
         Ok(info)
+    }
+
+    fn info<T: Transport>(&self, chip: &mut Chip<T>) -> Result<Info, ch9329::Error> {
+        let info = chip.info();
+        self.count(chip);
+        info
     }
 
     /// `first` and the requests queued behind it, with motions merged, up to a
@@ -499,18 +530,38 @@ impl Worker {
         held: &mut Held,
         request: &Request,
     ) -> (Result<(), Error>, Option<String>) {
-        for action in &request.actions {
-            if self.closing() {
-                return (Err(Error::Closed), None);
-            }
-            if request.stops < self.shared.stops.load(Ordering::Relaxed) || request.unwanted() {
-                return (Err(Error::Stopped), None);
-            }
-            if let Err(Failure { error, lost }) = self.carry_out(chip, held, *action) {
-                return (Err(error), lost);
-            }
+        if self.closing() {
+            return (Err(Error::Closed), None);
         }
-        (Ok(()), None)
+        let texts = held.texts;
+        let mut begun = false;
+        let mut actions = request.actions.iter().flat_map(|a| pieces(*a));
+        let settled = self.settle(chip, held);
+        let done = settled.and_then(|()| {
+            actions.try_for_each(|action| {
+                if self.closing() {
+                    return Err(Error::Closed.into());
+                }
+                if request.stops < self.shared.stops.load(Ordering::Relaxed) || request.unwanted() {
+                    return Err(Error::Stopped.into());
+                }
+                begun = true;
+                self.carry_out(chip, held, action)
+            })
+        });
+        let Err(Failure { error, mut lost }) = done else {
+            return (Ok(()), None);
+        };
+        if begun {
+            request.actions.iter().for_each(|a| held.let_go(*a));
+        }
+        held.texts = texts.saturating_sub(request.ends_texts());
+        if lost.is_none() {
+            // Tried again before the next request if this fails.
+            let settled = self.settle(chip, held);
+            lost = settled.err().and_then(|failure| failure.lost);
+        }
+        (Err(error), lost)
     }
 
     fn carry_out<T: Transport>(
@@ -520,29 +571,80 @@ impl Worker {
         action: Action,
     ) -> Result<(), Failure> {
         match action {
-            Action::CapsLockOff if self.caps_lock(chip)? => {
-                held.caps_lock_is_off = true;
-                match self.turn_caps_lock(chip, held, false)? {
-                    true => Ok(()),
-                    false => Err(Error::CapsLock.into()),
-                }
-            }
-            Action::CapsLockBack if std::mem::take(&mut held.caps_lock_is_off) => {
-                if !self.caps_lock(chip)? && !self.turn_caps_lock(chip, held, true)? {
-                    tracing::warn!(target: "input", "the target's Caps Lock did not go on again");
+            Action::CapsLockOff => {
+                held.texts += 1;
+                if self.caps_lock(chip)? {
+                    held.caps_lock_was_on = true;
+                    if !self.turn_caps_lock(chip, held, false)? {
+                        return Err(Error::CapsLock.into());
+                    }
                 }
                 Ok(())
             }
+            Action::CapsLockBack => {
+                held.texts = held.texts.saturating_sub(1);
+                match self.settle(chip, held) {
+                    // Tried again soon: the text is typed.
+                    Err(Failure { lost: None, .. }) => Ok(()),
+                    settled => settled,
+                }
+            }
             _ => {
+                if let Some(report) = held.leave(action) {
+                    self.report(chip, held, report)?;
+                }
                 for report in held.apply(action)? {
-                    let sent = chip.send(report);
-                    self.count(chip);
-                    sent?;
+                    self.report(chip, held, report)?;
                     *self.shared.taken.lock().unwrap() = Some(Instant::now());
                 }
                 Ok(())
             }
         }
+    }
+
+    /// Returns once the chip has taken `report`, which `held` agrees with.
+    fn report<T: Transport>(
+        &self,
+        chip: &mut Chip<T>,
+        held: &mut Held,
+        report: Report,
+    ) -> Result<(), Failure> {
+        let sent = chip.send(report);
+        self.count(chip);
+        held.unsure |= sent.is_err();
+        Ok(sent?)
+    }
+
+    /// Like [`Worker::settle`], but not while the target sleeps, which that could
+    /// end. The error is why the chip is lost; another one is left for later.
+    fn settle_awake<T: Transport>(
+        &self,
+        chip: &mut Chip<T>,
+        held: &mut Held,
+        info: Info,
+    ) -> Result<(), String> {
+        if !info.connected {
+            return Ok(());
+        }
+        let failure = self.settle(chip, held).err();
+        failure.and_then(|f| f.lost).map_or(Ok(()), Err)
+    }
+
+    /// Tell the chip what is down, unless it is known to have that, and turn Caps
+    /// Lock on again if no text needs it off any more.
+    fn settle<T: Transport>(&self, chip: &mut Chip<T>, held: &mut Held) -> Result<(), Failure> {
+        if held.unsure {
+            self.report(chip, held, held.mouse(0))?;
+            self.report(chip, held, Report::Keyboard(held.keyboard))?;
+            held.unsure = false;
+        }
+        if held.owes_caps_lock() {
+            if !self.caps_lock(chip)? && !self.turn_caps_lock(chip, held, true)? {
+                tracing::warn!(target: "input", "the target's Caps Lock did not go on again");
+            }
+            held.caps_lock_was_on = false;
+        }
+        Ok(())
     }
 
     /// Whether it is on, as far as the target sees the keyboard.
@@ -558,17 +660,27 @@ impl Worker {
         held: &mut Held,
         on: bool,
     ) -> Result<bool, Failure> {
-        for action in chord(&[CAPS_LOCK]) {
-            self.carry_out(chip, held, action)?;
-        }
-        let until = Instant::now() + LOCK_WAIT;
-        while self.caps_lock(chip)? != on {
-            if self.closing() || Instant::now() >= until {
-                return Ok(false);
+        let mut key = chord(&[CAPS_LOCK]).into_iter();
+        let pressed = key.try_for_each(|action| self.carry_out(chip, held, action));
+        let turned = pressed.and_then(|()| {
+            let until = Instant::now() + LOCK_WAIT;
+            while self.caps_lock(chip)? != on {
+                if self.closing() || Instant::now() >= until {
+                    return Ok(false);
+                }
+                thread::sleep(LOOK_EVERY);
             }
-            thread::sleep(LOOK_EVERY);
+            Ok(true)
+        });
+        if turned.is_err() {
+            held.let_go(Action::Key {
+                usage: CAPS_LOCK,
+                down: false,
+            });
+            // The key may have worked, and whoever asks next has to see that.
+            thread::sleep(LOCK_SHOWS);
         }
-        Ok(true)
+        turned
     }
 
     /// Answer requests with `error` until the link is switched or `time` is over.
@@ -676,6 +788,12 @@ impl Request {
         self.senders.iter().all(unwanted)
     }
 
+    /// How many texts of earlier requests it ends.
+    fn ends_texts(&self) -> u32 {
+        let count = |of| self.actions.iter().filter(|a| **a == of).count() as u32;
+        count(Action::CapsLockBack).saturating_sub(count(Action::CapsLockOff))
+    }
+
     fn answer(&self, result: &Result<(), Error>) {
         for sender in &self.senders {
             // Fails when the sender does not wait.
@@ -716,14 +834,21 @@ fn join(first: &[Action], then: &[Action]) -> Option<Action> {
     }
 }
 
-/// What the target was last told.
+/// What is to be down on the target. It outlasts a connection to the chip.
 #[derive(Default)]
 struct Held {
     keyboard: Keyboard,
     buttons: Buttons,
     pointer: Pointer,
-    /// Because of [`Action::CapsLockOff`].
-    caps_lock_is_off: bool,
+    /// The chip may have something else down: it did not take a report, or was
+    /// not told yet.
+    unsure: bool,
+    /// Those that are between their [`Action::CapsLockOff`] and
+    /// [`Action::CapsLockBack`]. A command can type between two strokes of the
+    /// window.
+    texts: u32,
+    /// Before the first of them, and it has not been turned on again.
+    caps_lock_was_on: bool,
 }
 
 /// The chip is two mice to the target, each with buttons of its own.
@@ -738,7 +863,49 @@ enum Pointer {
 }
 
 impl Held {
-    /// The reports that carry out `action`; none if it changes nothing.
+    /// Nothing, on a chip that was connected to anew and may have anything down.
+    fn anew(&self) -> Held {
+        // A button is let go of on the mouse that may still have it, at its place.
+        let pointer = match self.unsure || self.buttons != Buttons::NONE {
+            true => self.pointer,
+            false => Pointer::default(),
+        };
+        Held {
+            pointer,
+            unsure: true,
+            ..Held::default()
+        }
+    }
+
+    fn owes_caps_lock(&self) -> bool {
+        self.caps_lock_was_on && self.texts == 0
+    }
+
+    fn is_anything_down(&self) -> bool {
+        self.keyboard != Keyboard::default() || self.buttons != Buttons::NONE
+    }
+
+    /// What `action` presses is up again, once [`Worker::settle`] told the chip.
+    fn let_go(&mut self, action: Action) {
+        match action {
+            Action::Key { usage, .. } => self.apply_later(Action::Key { usage, down: false }),
+            Action::Button { button, .. } => self.apply_later(Action::Button {
+                button,
+                down: false,
+            }),
+            Action::ReleaseAll => self.apply_later(action),
+            _ => {}
+        }
+    }
+
+    /// Like [`Held::apply`], but [`Worker::settle`] tells the chip.
+    fn apply_later(&mut self, action: Action) {
+        let reports = self.apply(action);
+        self.unsure |= reports.is_ok_and(|r| !r.is_empty());
+    }
+
+    /// The reports that carry out `action`, behind that of [`Held::leave`]; none
+    /// if it changes nothing.
     fn apply(&mut self, action: Action) -> Result<Vec<Report>, Error> {
         let changed = match action {
             Action::Key { usage, down: true } => {
@@ -758,22 +925,19 @@ impl Held {
             }
             Action::Wheel(notches) => (notches != 0).then(|| self.mouse(notches)),
             Action::MoveTo { x, y } => {
-                let mut reports = self.leave(|p| matches!(p, Pointer::At { .. }));
                 self.pointer = Pointer::At { x, y };
-                reports.push(self.mouse(0));
-                return Ok(reports);
+                Some(self.mouse(0))
             }
             Action::MoveBy { dx: 0, dy: 0 } => None,
             Action::MoveBy { dx, dy } => {
-                let mut reports = self.leave(|p| *p == Pointer::Relative);
                 self.pointer = Pointer::Relative;
-                reports.extend(steps(dx, dy).map(|(dx, dy)| Report::Relative {
+                let step = |(dx, dy)| Report::Relative {
                     buttons: self.buttons,
                     dx,
                     dy,
                     wheel: 0,
-                }));
-                return Ok(reports);
+                };
+                return Ok(steps(dx, dy).map(step).collect());
             }
             Action::ReleaseAll => {
                 let keys = std::mem::take(&mut self.keyboard) != Keyboard::default();
@@ -807,18 +971,34 @@ impl Held {
         }
     }
 
-    /// Let go of the buttons on the mouse in use, unless it `stays` in use.
-    /// The next report presses them on the other one.
-    fn leave(&self, stays: impl Fn(&Pointer) -> bool) -> Vec<Report> {
-        if stays(&self.pointer) || self.buttons == Buttons::NONE {
-            return Vec::new();
-        }
+    /// Lets go of the buttons on the mouse in use if `action` moves the other
+    /// one, which gets them with its next report. The chip has to have taken this
+    /// before that: only the mouse in use is told again.
+    fn leave(&self, action: Action) -> Option<Report> {
+        let stays = match action {
+            Action::MoveTo { .. } => self.pointer != Pointer::Relative,
+            Action::MoveBy { dx, dy } => self.pointer == Pointer::Relative || (dx, dy) == (0, 0),
+            _ => true,
+        };
         let released = Held {
             buttons: Buttons::NONE,
             ..*self
         };
-        vec![released.mouse(0)]
+        (!stays && self.buttons != Buttons::NONE).then(|| released.mouse(0))
     }
+}
+
+/// `action` in parts of one step each, so that a long way can be stopped.
+fn pieces(action: Action) -> impl Iterator<Item = Action> {
+    let (whole, way) = match action {
+        Action::MoveBy { dx, dy } => (None, (dx, dy)),
+        _ => (Some(action), (0, 0)),
+    };
+    let step = |(dx, dy): (i8, i8)| Action::MoveBy {
+        dx: dx.into(),
+        dy: dy.into(),
+    };
+    whole.into_iter().chain(steps(way.0, way.1).map(step))
 }
 
 /// A motion in steps that fit a report.

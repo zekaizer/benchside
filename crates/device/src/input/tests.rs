@@ -15,10 +15,11 @@ fn left(down: bool) -> Action {
 
 /// `(command, data)` of the frames that `actions` lead to.
 fn reports(held: &mut Held, actions: &[Action]) -> Vec<Report> {
-    actions
-        .iter()
-        .flat_map(|a| held.apply(*a).unwrap())
-        .collect()
+    let reports = |a: &Action| {
+        let left = held.leave(*a).into_iter();
+        left.chain(held.apply(*a).unwrap()).collect::<Vec<_>>()
+    };
+    actions.iter().flat_map(reports).collect()
 }
 
 fn pressed(buttons: &[Button]) -> Buttons {
@@ -201,10 +202,44 @@ struct Wire {
     connections: u32,
     /// The target's Caps Lock.
     caps_lock: bool,
+    /// When it changed: the light follows a little later.
+    turned: Option<Instant>,
     /// The target does not change it.
     caps_lock_stays: bool,
     /// The target does not see the keyboard.
     unseen: bool,
+    /// By the command and its data. Asked once for each.
+    loses: Option<Loses>,
+}
+
+type Loses = Box<dyn FnMut(u8, &[u8]) -> Lost + Send>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lost {
+    Nothing,
+    /// The chip does not get it.
+    Command,
+    /// The chip carries it out.
+    Answer,
+    /// The chip refuses it.
+    Refused,
+}
+
+impl Wire {
+    /// Lose `what` of the first command that `is` so.
+    fn lose_once(&mut self, what: Lost, is: impl Fn(u8, &[u8]) -> bool + Send + 'static) {
+        let mut what = Some(what);
+        self.loses = Some(Box::new(move |command, data| {
+            let lost = is(command, data).then(|| what.take()).flatten();
+            lost.unwrap_or(Lost::Nothing)
+        }));
+    }
+
+    /// The last report of the keyboard.
+    fn keys(&self) -> &[u8] {
+        let last = self.sent.iter().rfind(|(command, _)| *command == 2);
+        last.map_or(&[], |(_, data)| data)
+    }
 }
 
 impl Transport for Line {
@@ -217,16 +252,30 @@ impl Transport for Line {
             return Ok(()); // no command
         }
         let command = frame[3];
-        let info = [0x30, u8::from(!w.unseen), u8::from(w.caps_lock) << 1];
-        let data: &[u8] = if command == 1 { &info } else { &[0] };
-        if command != 1 {
+        let lost = match &mut w.loses {
+            Some(loses) => loses(command, &frame[5..frame.len() - 1]),
+            None => Lost::Nothing,
+        };
+        if lost == Lost::Command {
+            return Ok(());
+        }
+        let late = |at: Instant| at.elapsed() < LOCK_SHOWS / 2;
+        let light = w.caps_lock != w.turned.is_some_and(late);
+        let info = [0x30, u8::from(!w.unseen), u8::from(light) << 1];
+        let data: &[u8] = match command {
+            _ if lost == Lost::Refused => &[0xE5],
+            1 => &info,
+            _ => &[0],
+        };
+        if command != 1 && lost != Lost::Refused {
             let sent = frame[5..frame.len() - 1].to_vec();
             if command == 2 && sent.contains(&CAPS_LOCK) && !w.caps_lock_stays {
                 w.caps_lock = !w.caps_lock;
+                w.turned = Some(Instant::now());
             }
             w.sent.push((command, sent));
         }
-        if !w.silent {
+        if !w.silent && lost != Lost::Answer {
             let mut answer = [&[0x57, 0xAB, 0, command | 0x80, data.len() as u8], data].concat();
             answer.push(answer.iter().fold(0, |s, b| s.wrapping_add(*b)));
             w.arriving.extend(answer);
@@ -313,7 +362,7 @@ fn input_returns_once_the_chip_took_it() {
     assert!(b.input.taken_at().is_some_and(|at| at >= begun));
     let sent = b.line.0.lock().unwrap().sent.clone();
     assert_eq!(
-        sent,
+        sent[sent.len() - 2..],
         [
             (2, vec![0, 0, 4, 0, 0, 0, 0, 0]),
             (2, vec![0, 0, 0, 0, 0, 0, 0, 0])
@@ -401,6 +450,44 @@ fn disconnecting_lets_go_of_the_keys_and_of_the_chip() {
     assert_eq!(b.input.send([key(6, true)]).wait(), Ok(()));
     assert_eq!(b.input.connect().wait(), Ok(()), "again");
     assert_eq!(b.line.0.lock().unwrap().connections, 2);
+}
+
+/// Long enough that more is sent before it ends.
+#[track_caller]
+fn begin_a_long_text(b: &Bench) -> Reply {
+    b.until_ready();
+    let long = b.input.send(chord(&[4]).repeat(100_000));
+    while b.line.0.lock().unwrap().sent.is_empty() {
+        thread::yield_now();
+    }
+    long
+}
+
+#[test]
+fn what_was_sent_before_disconnecting_is_carried_out() {
+    let b = Bench::new();
+    let long = begin_a_long_text(&b);
+    let last_key = b.input.send(chord(&[5]));
+    let disconnected = b.input.disconnect();
+    assert_eq!(long.wait(), Ok(()));
+    assert_eq!(last_key.wait(), Ok(()));
+    assert_eq!(disconnected.wait(), Ok(()));
+    assert_eq!(b.input.state(), State::Disconnected);
+}
+
+#[test]
+fn connecting_soon_after_disconnecting_lets_go_of_the_keys_too() {
+    let b = Bench::new();
+    let long = begin_a_long_text(&b);
+    let held = b.input.send([key(5, true)]);
+    let disconnected = b.input.disconnect();
+    let connected = b.input.connect();
+    let next = b.input.send([key(6, true)]);
+    for reply in [long, held, disconnected, connected, next] {
+        assert_eq!(reply.wait(), Ok(()));
+    }
+    let last = b.line.0.lock().unwrap().sent.last().cloned();
+    assert_eq!(last, Some((2, vec![0, 0, 6, 0, 0, 0, 0, 0])));
 }
 
 #[test]
@@ -523,6 +610,194 @@ fn a_long_text_ends_when_nobody_wants_it_or_it_is_stopped() {
     assert_eq!(bench.input.send(chord(&[4])).wait(), Ok(()));
 }
 
+#[test]
+fn a_long_way_of_the_pointer_can_be_stopped() {
+    let b = Bench::new();
+    b.until_ready();
+    let sent = || b.line.0.lock().unwrap().sent.len();
+    let far = Action::MoveBy {
+        dx: 127 * 1_000_000,
+        dy: 0,
+    };
+    let moved = b.input.send([far]);
+    while sent() < 10 {
+        thread::yield_now();
+    }
+    assert_eq!(b.input.stop().wait(), Ok(()));
+    assert_eq!(moved.wait(), Err(Error::Stopped));
+    assert!(sent() < 1_000_000, "{}", sent());
+    let moved = b.input.send([far]);
+    drop(b.running);
+    assert_eq!(moved.wait(), Err(Error::Closed));
+}
+
+const NO_KEYS: [u8; 8] = [0; 8];
+
+#[test]
+fn a_key_whose_release_was_lost_can_be_let_go_of() {
+    let b = Bench::new();
+    b.until_ready();
+    assert_eq!(b.input.send([key(4, true)]).wait(), Ok(()));
+    let mut w = b.line.0.lock().unwrap();
+    w.lose_once(Lost::Command, |command, data| {
+        command == 2 && data == NO_KEYS
+    });
+    drop(w);
+    let lost = b.input.send([key(4, false)]).wait();
+    assert!(matches!(lost, Err(Error::NotTaken(_))), "{lost:?}");
+    assert_eq!(b.input.stop().wait(), Ok(()));
+    assert_eq!(b.line.0.lock().unwrap().keys(), NO_KEYS);
+}
+
+#[test]
+fn a_key_whose_release_was_lost_does_not_stay_down() {
+    let b = Bench::new();
+    b.until_ready();
+    assert_eq!(b.input.send([key(4, true)]).wait(), Ok(()));
+    let mut w = b.line.0.lock().unwrap();
+    w.lose_once(Lost::Command, |command, data| {
+        command == 2 && data == NO_KEYS
+    });
+    drop(w);
+    let asked = Instant::now();
+    assert!(b.input.send([key(4, false)]).wait().is_err());
+    while b.line.0.lock().unwrap().keys() != NO_KEYS {
+        assert!(asked.elapsed() < INFO_EVERY / 2, "it is still down");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn closing_lets_go_also_if_a_release_is_lost() {
+    let b = Bench::new();
+    b.until_ready();
+    assert_eq!(b.input.send([key(4, true)]).wait(), Ok(()));
+    let mut w = b.line.0.lock().unwrap();
+    w.lose_once(Lost::Command, |command, data| {
+        command == 2 && data == NO_KEYS
+    });
+    drop(w);
+    let line = b.line.clone();
+    drop(b.running);
+    assert_eq!(line.0.lock().unwrap().keys(), NO_KEYS);
+}
+
+#[test]
+fn a_button_stays_on_its_mouse_until_that_let_go_of_it() {
+    let b = Bench::new();
+    b.until_ready();
+    let pressed = [Action::MoveTo { x: 5, y: 5 }, left(true)];
+    assert_eq!(b.input.send(pressed).wait(), Ok(()));
+    let mut w = b.line.0.lock().unwrap();
+    w.lose_once(Lost::Command, |command, _| command == 4);
+    drop(w);
+    let step = Action::MoveBy { dx: 1, dy: 0 };
+    assert!(b.input.send([step]).wait().is_err());
+    assert_eq!(b.input.stop().wait(), Ok(()));
+    let sent = b.line.0.lock().unwrap().sent.clone();
+    let absolute = sent.iter().rfind(|(command, _)| *command == 4).unwrap();
+    assert_eq!(absolute.1[1], 0, "no button is down");
+}
+
+#[test]
+fn a_request_that_failed_holds_nothing_down_when_the_next_one_begins() {
+    let b = Bench::new();
+    b.until_ready();
+    b.line.0.lock().unwrap().sent.clear();
+    let ctrl = 0xE0;
+    // What another request holds stays down.
+    assert_eq!(b.input.send([key(LEFT_SHIFT, true)]).wait(), Ok(()));
+    let mut w = b.line.0.lock().unwrap();
+    w.lose_once(Lost::Answer, |command, data| command == 2 && data[2] == 4);
+    drop(w);
+    // Also what it was to hold.
+    let failed = b.input.send([key(ctrl, true), key(4, true)]);
+    let next = b.input.send([key(5, true)]);
+    assert!(matches!(failed.wait(), Err(Error::NotTaken(_))));
+    assert_eq!(next.wait(), Ok(()));
+    let sent = b.line.0.lock().unwrap().sent.clone();
+    let keys = |r: &(u8, Vec<u8>)| (r.0 == 2).then(|| (r.1[0], r.1[2]));
+    let (shift, both) = (0x02, 0x03);
+    assert_eq!(
+        sent.iter().filter_map(keys).collect::<Vec<_>>(),
+        [(shift, 0), (both, 0), (both, 4), (shift, 0), (shift, 5)]
+    );
+}
+
+#[test]
+fn a_request_that_nobody_wants_any_more_holds_nothing_down() {
+    let b = Bench::new();
+    b.until_ready();
+    let far = Action::MoveBy {
+        dx: 127 * 1_000_000,
+        dy: 0,
+    };
+    let sent = || b.line.0.lock().unwrap().sent.len();
+    let drag = b.input.send([left(true), far, left(false)]);
+    assert_eq!(drag.wait_unless(&|| sent() > 10), Err(Error::Stopped));
+    let sent = b.line.0.lock().unwrap().sent.clone();
+    let mouse = sent.iter().rfind(|(command, _)| *command == 5).unwrap();
+    assert_eq!(mouse.1[1], 0, "no button is down");
+}
+
+#[test]
+fn a_request_that_did_not_begin_lets_go_of_nothing() {
+    let b = Bench::new();
+    let long = begin_a_long_text(&b);
+    let hold = b.input.send([key(5, true)]);
+    let text = b
+        .input
+        .send([Action::ReleaseAll, key(6, true), key(6, false)]);
+    assert_eq!(text.wait_unless(&|| true), Err(Error::Stopped));
+    assert_eq!((long.wait(), hold.wait()), (Ok(()), Ok(())));
+    assert_eq!(b.line.0.lock().unwrap().keys()[2], 5);
+}
+
+/// The buttons that are down on the mouse of `command`.
+fn buttons(b: &Bench, command: u8) -> Option<u8> {
+    let sent = &b.line.0.lock().unwrap().sent;
+    let last = sent.iter().rfind(|(c, _)| *c == command);
+    last.map(|(_, data)| data[1])
+}
+
+#[test]
+fn a_new_connection_lets_go_of_what_is_down_on_the_chip() {
+    let b = Bench::new();
+    b.until_ready();
+    // From a program that was killed.
+    assert_eq!(b.line.0.lock().unwrap().keys(), NO_KEYS);
+    assert_eq!(buttons(&b, 5), Some(0));
+
+    // From before the line to the chip was lost.
+    let drag = [key(4, true), Action::MoveTo { x: 5, y: 6 }, left(true)];
+    assert_eq!(b.input.send(drag).wait(), Ok(()));
+    b.line.0.lock().unwrap().unplugged = true;
+    b.until("unavailable", |s| matches!(s, State::Unavailable(_)));
+    let mut w = b.line.0.lock().unwrap();
+    assert_eq!(w.keys()[2], 4);
+    w.unplugged = false;
+    drop(w);
+    b.until_ready();
+    assert_eq!(b.line.0.lock().unwrap().keys(), NO_KEYS);
+    assert_eq!(buttons(&b, 4), Some(0), "on the mouse that pressed it");
+}
+
+#[test]
+fn a_target_that_sleeps_is_not_told_anything_before_there_is_input() {
+    let b = Bench::new();
+    b.until_ready();
+    b.line.0.lock().unwrap().unseen = true;
+    assert_eq!(b.input.reconnect().wait(), Ok(()));
+    b.line.0.lock().unwrap().sent.clear();
+    // Neither when this ends nor when it begins.
+    assert_eq!(b.input.reconnect().wait(), Ok(()));
+    assert_eq!(b.line.0.lock().unwrap().sent, []);
+    assert_eq!(b.input.send([key(4, true)]).wait(), Ok(()));
+    let sent = b.line.0.lock().unwrap().sent.clone();
+    let commands: Vec<_> = sent.iter().map(|(command, _)| *command).collect();
+    assert_eq!(commands, [5, 2, 2], "all up, then the key");
+}
+
 /// The keys that were pressed, one by one, without those that were let go of.
 fn typed(bench: &Bench) -> Vec<u8> {
     let sent = &bench.line.0.lock().unwrap().sent;
@@ -570,6 +845,96 @@ fn the_locks_of_a_target_that_does_not_see_the_keyboard_do_not_count() {
     let text = crate::text::keystrokes("a").unwrap();
     assert_eq!(b.input.send(text).wait(), Ok(()));
     assert_eq!(typed(&b), [4]);
+}
+
+/// Whether Caps Lock is on soon, without more input.
+fn caps_lock_comes_back(b: &Bench) -> bool {
+    let deadline = Instant::now() + INFO_EVERY / 2;
+    while !b.line.0.lock().unwrap().caps_lock {
+        if Instant::now() > deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+#[test]
+fn caps_lock_goes_on_again_although_an_answer_is_lost() {
+    let b = Bench::new();
+    b.until_ready();
+    let mut w = b.line.0.lock().unwrap();
+    w.caps_lock = true;
+    // The question behind the text.
+    let mut texts = 0;
+    w.loses = Some(Box::new(move |command, data| {
+        texts += u32::from(command == 2 && data[2] == 4);
+        match command == 1 && texts == 1 {
+            true => {
+                texts += 1;
+                Lost::Answer
+            }
+            false => Lost::Nothing,
+        }
+    }));
+    drop(w);
+    let text = crate::text::keystrokes("a").unwrap();
+    assert_eq!(b.input.send(text).wait(), Ok(()), "it is typed");
+    assert!(caps_lock_comes_back(&b));
+}
+
+#[test]
+fn a_caps_lock_key_that_worked_although_it_failed_is_made_up_for() {
+    let b = Bench::new();
+    b.until_ready();
+    let mut w = b.line.0.lock().unwrap();
+    w.caps_lock = true;
+    // Refused at once, so the light does not show it yet.
+    w.lose_once(Lost::Refused, |command, data| {
+        command == 2 && data == NO_KEYS
+    });
+    drop(w);
+    let failed = b.input.send([Action::CapsLockOff]).wait();
+    assert!(matches!(failed, Err(Error::NotTaken(_))), "{failed:?}");
+    assert!(caps_lock_comes_back(&b));
+    assert_eq!(b.line.0.lock().unwrap().keys(), NO_KEYS);
+}
+
+#[test]
+fn a_text_within_another_one_leaves_caps_lock_off() {
+    let b = Bench::new();
+    b.until_ready();
+    b.line.0.lock().unwrap().caps_lock = true;
+    // The window sends a text in strokes.
+    let [first, last] = <[_; 2]>::try_from(crate::text::strokes("ab").unwrap()).unwrap();
+    assert_eq!(b.input.send(first).wait(), Ok(()));
+    let script = crate::text::keystrokes("c").unwrap();
+    assert_eq!(b.input.send(script).wait(), Ok(()));
+    assert!(!b.line.0.lock().unwrap().caps_lock);
+    assert_eq!(b.input.send(last).wait(), Ok(()));
+    assert_eq!(typed(&b), [CAPS_LOCK, 4, 6, 5, CAPS_LOCK]);
+    assert!(b.line.0.lock().unwrap().caps_lock);
+}
+
+#[test]
+fn caps_lock_goes_on_again_after_a_text_that_failed() {
+    let strokes = crate::text::strokes("ab").unwrap();
+    let whole = vec![strokes.concat()];
+    // The keystroke that is lost: of a text in one, and the first and the last
+    // of one in strokes.
+    for (requests, lost) in [(whole, 5), (strokes[..1].to_vec(), 4), (strokes, 5)] {
+        let b = Bench::new();
+        b.until_ready();
+        let mut w = b.line.0.lock().unwrap();
+        w.caps_lock = true;
+        w.lose_once(Lost::Command, move |c, data| c == 2 && data[2] == lost);
+        drop(w);
+        let results = requests.into_iter().map(|r| b.input.send(r).wait());
+        let results: Vec<_> = results.collect();
+        assert!(results.last().unwrap().is_err());
+        assert!(caps_lock_comes_back(&b), "{lost}");
+        assert_eq!(b.line.0.lock().unwrap().keys(), NO_KEYS);
+    }
 }
 
 #[test]
