@@ -136,6 +136,11 @@ wait, so use it for what takes longer:
 ./benchside wait text done --new --timeout 5m
 ```
 
+A text that a window or a menu covered for a while is not new after that. One that was
+erased or overwritten is, when it comes again. Output that repeats itself can be mistaken
+if nearly a whole screen of it comes between two readings: then wait for something that
+is different each time, such as a number (`echo done 7`).
+
 A text that comes and goes while a picture is being read is missed; `--region` makes the
 reading shorter. A label that goes over two lines is not found: wait for one of its
 lines. `text --json`

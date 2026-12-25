@@ -366,6 +366,7 @@ pub enum WaitFor {
         text: ocr::Wanted,
         /// Only if it was not there when the wait began, also if it has scrolled since
         ///
+        /// Nor is it new if something covered it for a while; if it was erased, it is.
         /// What comes in the first half second counts as there before, as a line that
         /// was typed may take that long to show. If the time is over, the standard
         /// error tells where such a text is.

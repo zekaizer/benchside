@@ -64,7 +64,7 @@ pub trait Eyes {
 }
 
 /// Steps per channel that a pixel may change by itself.
-const ALIKE: u8 = 8;
+pub const ALIKE: u8 = 8;
 /// Around a part in which text is looked for, so that its edges are seen.
 const MARGIN: u32 = 16;
 
