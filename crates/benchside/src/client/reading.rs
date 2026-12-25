@@ -32,7 +32,7 @@ pub fn open(script: Script) -> Result<Models, String> {
 pub struct Pages {
     /// Each with its part, or with none for all of the picture.
     pages: Vec<(Option<Region>, Page)>,
-    /// In this nothing is read.
+    /// A text with its middle in one of them does not count.
     ignored: Vec<Region>,
     /// What the last picture took.
     looked: Looked,
@@ -125,11 +125,12 @@ impl Pages {
         }
     }
 
-    /// With their places in the target's picture.
+    /// With their places in the target's picture. Not those of which all is ignored.
     fn pieces(&self) -> impl Iterator<Item = Vec<Piece>> {
         let ignored = |piece: &Piece| {
-            let middle = piece.area.middle();
-            self.ignored.iter().any(|i| area_of(i).holds(middle))
+            let y = piece.area.middle().1;
+            let mut letters = piece.letters.iter();
+            letters.all(|l| self.ignores((piece.area.x + l.at as u32, y)))
         };
         self.pages.iter().map(move |(region, page)| {
             let (x, y) = region.map_or((0, 0), |r| (r.x, r.y));
@@ -142,8 +143,13 @@ impl Pages {
         })
     }
 
+    fn ignores(&self, place: (u32, u32)) -> bool {
+        self.ignored.iter().any(|i| area_of(i).holds(place))
+    }
+
     fn find(&self, wanted: &Wanted) -> Vec<Found> {
         let found = self.pieces().flat_map(|pieces| wanted.find(&pieces));
+        let found = found.filter(|f| !self.ignores(f.area.middle()));
         let found = found.map(|f| Found {
             region: region_of(f.area),
             text: f.text,
@@ -497,6 +503,27 @@ mod tests {
         let seen = until(&Reads, &wanted("login:"), false, wait, see, |_| ()).unwrap();
         let places: Vec<_> = seen.found.iter().map(|f| f.region.x / 100).collect();
         assert_eq!(places, [1, 0], "{:?}", seen.found);
+    }
+
+    #[test]
+    fn a_part_of_a_line_can_be_ignored() {
+        let png = screen(&[(20, 40, RUN)]);
+        let find = |text: &str, ignored: &str| {
+            let see = |_| Ok(gives(&png, Ended::Met));
+            let mut wait = first(&[], 0);
+            wait.ignored = vec![region(ignored)];
+            let seen = until(&Reads, &wanted(text), false, wait, see, |_| ()).unwrap();
+            seen.found.len()
+        };
+        // The letters of "$ ./run" are 10 pixels apart, from 17 on.
+        assert_eq!(find("run", "50,30,60,40"), 0);
+        assert_eq!(find("$", "50,30,60,40"), 1);
+        assert_eq!(
+            find("$", "30,30,80,40"),
+            1,
+            "also if it is most of the line"
+        );
+        assert_eq!(find("$", "10,30,100,40"), 0);
     }
 
     #[test]
