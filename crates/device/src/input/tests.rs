@@ -836,6 +836,42 @@ fn the_locks_of_a_target_that_does_not_see_the_keyboard_do_not_count() {
     assert_eq!(typed(&b), [4]);
 }
 
+/// Whether Caps Lock is on soon, without more input.
+fn caps_lock_comes_back(b: &Bench) -> bool {
+    let deadline = Instant::now() + INFO_EVERY / 2;
+    while !b.line.0.lock().unwrap().caps_lock {
+        if Instant::now() > deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+#[test]
+fn caps_lock_goes_on_again_although_an_answer_is_lost() {
+    let b = Bench::new();
+    b.until_ready();
+    let mut w = b.line.0.lock().unwrap();
+    w.caps_lock = true;
+    // The question behind the text.
+    let mut texts = 0;
+    w.loses = Some(Box::new(move |command, data| {
+        texts += u32::from(command == 2 && data[2] == 4);
+        match command == 1 && texts == 1 {
+            true => {
+                texts += 1;
+                Lost::Answer
+            }
+            false => Lost::Nothing,
+        }
+    }));
+    drop(w);
+    let text = crate::text::keystrokes("a").unwrap();
+    assert_eq!(b.input.send(text).wait(), Ok(()), "it is typed");
+    assert!(caps_lock_comes_back(&b));
+}
+
 #[test]
 fn closing_turns_caps_lock_on_again() {
     let b = Bench::new();

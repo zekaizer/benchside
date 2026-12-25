@@ -25,7 +25,7 @@ const INFO_EVERY: Duration = Duration::from_secs(1);
 const LOCK_SHOWS: Duration = Duration::from_millis(50);
 /// The longest wait for the target to turn Caps Lock on or off.
 const LOCK_WAIT: Duration = Duration::from_secs(1);
-/// How soon the chip is told again what is down, if it did not take a report.
+/// How soon [`Worker::settle`] is tried again.
 const TELL_AGAIN: Duration = Duration::from_millis(50);
 /// Unanswered questions in a row that end the connection.
 const MAX_SILENCE: u32 = 3;
@@ -437,7 +437,7 @@ impl Worker {
                         if request.actions.iter().any(is_lock) {
                             ask_at = ask_at.min(Instant::now() + LOCK_SHOWS);
                         }
-                        if held.unsure {
+                        if held.unsure || held.owes_caps_lock() {
                             ask_at = ask_at.min(Instant::now() + TELL_AGAIN);
                         }
                         if let Some(why) = lost {
@@ -455,9 +455,9 @@ impl Worker {
                 let awake = self.shared.state.lock().unwrap().reaches_target();
                 if awake || held.is_anything_down() {
                     held.apply_later(Action::ReleaseAll);
+                    held.typing = false;
                     let _ = (0..MAX_SILENCE).any(|_| self.settle(chip, held).is_ok());
                 }
-                let _ = self.carry_out(chip, held, Action::CapsLockBack);
                 return Ok(match self.closing() {
                     true => Next::End,
                     false => Next::Follow(switched),
@@ -567,18 +567,23 @@ impl Worker {
         action: Action,
     ) -> Result<(), Failure> {
         match action {
-            Action::CapsLockOff if self.caps_lock(chip)? => {
-                held.caps_lock_is_off = true;
-                match self.turn_caps_lock(chip, held, false)? {
-                    true => Ok(()),
-                    false => Err(Error::CapsLock.into()),
-                }
-            }
-            Action::CapsLockBack if std::mem::take(&mut held.caps_lock_is_off) => {
-                if !self.caps_lock(chip)? && !self.turn_caps_lock(chip, held, true)? {
-                    tracing::warn!(target: "input", "the target's Caps Lock did not go on again");
+            Action::CapsLockOff => {
+                held.typing = true;
+                if self.caps_lock(chip)? {
+                    held.caps_lock_was_on = true;
+                    if !self.turn_caps_lock(chip, held, false)? {
+                        return Err(Error::CapsLock.into());
+                    }
                 }
                 Ok(())
+            }
+            Action::CapsLockBack => {
+                held.typing = false;
+                match self.settle(chip, held) {
+                    // Tried again soon: the text is typed.
+                    Err(Failure { lost: None, .. }) => Ok(()),
+                    settled => settled,
+                }
             }
             _ => {
                 if let Some(report) = held.leave(action) {
@@ -621,12 +626,19 @@ impl Worker {
         failure.and_then(|f| f.lost).map_or(Ok(()), Err)
     }
 
-    /// Tell the chip what is down, unless it is known to have that.
+    /// Tell the chip what is down, unless it is known to have that, and turn Caps
+    /// Lock on again if no text needs it off any more.
     fn settle<T: Transport>(&self, chip: &mut Chip<T>, held: &mut Held) -> Result<(), Failure> {
         if held.unsure {
             self.report(chip, held, held.mouse(0))?;
             self.report(chip, held, Report::Keyboard(held.keyboard))?;
             held.unsure = false;
+        }
+        if held.owes_caps_lock() {
+            if !self.caps_lock(chip)? && !self.turn_caps_lock(chip, held, true)? {
+                tracing::warn!(target: "input", "the target's Caps Lock did not go on again");
+            }
+            held.caps_lock_was_on = false;
         }
         Ok(())
     }
@@ -644,9 +656,15 @@ impl Worker {
         held: &mut Held,
         on: bool,
     ) -> Result<bool, Failure> {
-        for action in chord(&[CAPS_LOCK]) {
-            self.carry_out(chip, held, action)?;
+        let mut key = chord(&[CAPS_LOCK]).into_iter();
+        let pressed = key.try_for_each(|action| self.carry_out(chip, held, action));
+        if pressed.is_err() {
+            held.let_go(Action::Key {
+                usage: CAPS_LOCK,
+                down: false,
+            });
         }
+        pressed?;
         let until = Instant::now() + LOCK_WAIT;
         while self.caps_lock(chip)? != on {
             if self.closing() || Instant::now() >= until {
@@ -811,8 +829,10 @@ struct Held {
     /// The chip may have something else down: it did not take a report, or was
     /// not told yet.
     unsure: bool,
-    /// Because of [`Action::CapsLockOff`].
-    caps_lock_is_off: bool,
+    /// From [`Action::CapsLockOff`] to [`Action::CapsLockBack`].
+    typing: bool,
+    /// Before that, and it has not been turned on again.
+    caps_lock_was_on: bool,
 }
 
 /// The chip is two mice to the target, each with buttons of its own.
@@ -839,6 +859,10 @@ impl Held {
             unsure: true,
             ..Held::default()
         }
+    }
+
+    fn owes_caps_lock(&self) -> bool {
+        self.caps_lock_was_on && !self.typing
     }
 
     fn is_anything_down(&self) -> bool {
