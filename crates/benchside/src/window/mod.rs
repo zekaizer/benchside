@@ -310,7 +310,7 @@ impl App {
         }
     }
 
-    fn picture(&mut self, ui: &mut Ui, live: &Live) {
+    fn picture(&mut self, ui: &mut Ui, live: &Live, fullscreen: bool) {
         let area = self.area(live);
         let frame = live.picture.whole();
         let captured = Vec2::new(frame.width as f32, frame.height as f32);
@@ -318,8 +318,7 @@ impl App {
         let source = source.map(|s| Vec2::new(s.width as f32, s.height as f32));
         let pixels = view::proportions(area, captured, source, self.ratio);
         let room = ui.available_rect_before_wrap();
-        // For the line around it.
-        let inside = room.shrink(1.0);
+        let inside = inside(room, fullscreen, self.panel);
         let placed = Placed::new(inside, pixels, self.size, ui.pixels_per_point());
         if std::mem::take(&mut self.snug) {
             fit_window(ui, room, &placed);
@@ -522,7 +521,7 @@ impl eframe::App for App {
         CentralPanel::default()
             .frame(Frame::NONE.fill(Palette::of(ui).background))
             .show(ui, |ui| match live {
-                Some(l) => self.picture(ui, l),
+                Some(l) => self.picture(ui, l, fullscreen),
                 None => {
                     self.controls.detach(ui.ctx());
                     self.dot.show(ui.ctx(), false);
@@ -537,6 +536,20 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         drop(self.session.lock().unwrap().take());
     }
+}
+
+/// What the line around the picture leaves of `room`. In fullscreen it takes
+/// nothing at the edges of the screen: there is nothing beside the picture. The
+/// `panel` is at the right.
+fn inside(room: Rect, fullscreen: bool, panel: bool) -> Rect {
+    let line = match fullscreen {
+        true => Margin {
+            right: panel.into(),
+            ..Margin::ZERO
+        },
+        false => Margin::same(1),
+    };
+    room - line
 }
 
 /// The tabs of the panel, over its whole width. Returns the one to show.
@@ -712,6 +725,74 @@ fn repaints(ctx: egui::Context) -> Notify {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The room that egui leaves the picture on a `screen` of so many pixels.
+    fn room_on(screen: Vec2, pixels_per_point: f32, panel: bool) -> Rect {
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen / pixels_per_point)),
+            ..Default::default()
+        };
+        let root = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+        root.native_pixels_per_point = Some(pixels_per_point);
+        let mut room = Rect::NOTHING;
+        let mut output = ctx.run_ui(input, |ui| {
+            assert_eq!(ui.pixels_per_point(), pixels_per_point);
+            if panel {
+                egui::Panel::right("side")
+                    .exact_size(PANEL_WIDTH)
+                    .show(ui, |_| {});
+            }
+            CentralPanel::default()
+                .frame(Frame::NONE)
+                .show(ui, |ui| room = ui.available_rect_before_wrap());
+        });
+        output.textures_delta.clear();
+        room
+    }
+
+    const SCALES: [f32; 9] = [1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0];
+
+    #[test]
+    fn a_picture_as_large_as_the_screen_is_whole_in_fullscreen() {
+        for scale in SCALES {
+            for (width, height) in [(1920, 1080), (2560, 1440), (3840, 2160)] {
+                let pixels = Vec2::new(width as f32, height as f32);
+                let area = Area {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                };
+                let room = inside(room_on(pixels, scale, false), true, false);
+                for size in [Size::Fit, Size::Fill, Size::Same] {
+                    let case = format!("{width}x{height}, {size:?} at {scale}");
+                    let placed = Placed::new(room, pixels, size, scale);
+                    assert!(placed.is_whole(area), "{case}");
+                    for focus in [Vec2::ZERO, Vec2::splat(1.0)] {
+                        let shown = placed.shown(focus);
+                        let shown = [shown.min.x, shown.min.y, shown.max.x, shown.max.y];
+                        let shown = shown.map(|at| at * scale);
+                        let all = [0.0, 0.0, pixels.x, pixels.y];
+                        let off = shown.iter().zip(all).map(|(a, b)| (a - b).abs());
+                        assert!(off.fold(0.0, f32::max) < 0.01, "{case}: {shown:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_line_around_the_picture_has_room_beside_the_panel_and_in_the_window() {
+        let screen = Vec2::new(1920.0, 1080.0);
+        let all = room_on(screen, 1.0, false);
+        assert_eq!(inside(all, false, false), all.shrink(1.0));
+        let beside = room_on(screen, 1.0, true);
+        assert_eq!(beside.right(), 1920.0 - PANEL_WIDTH);
+        assert_eq!(inside(beside, false, true), beside.shrink(1.0));
+        let expected = beside.with_max_x(beside.right() - 1.0);
+        assert_eq!(inside(beside, true, true), expected);
+    }
 
     #[test]
     fn a_tab_is_chosen_with_a_click_and_the_picture_needs_one() {

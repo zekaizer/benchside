@@ -1,6 +1,7 @@
 //! How large the picture is, and where it is when it is larger than its room.
 
 use device::bars::Area;
+use eframe::egui::emath::GUI_ROUNDING;
 use eframe::egui::{Pos2, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 
@@ -68,6 +69,9 @@ pub struct Placed {
 impl Placed {
     /// `pixels`: from [`proportions`].
     pub fn new(room: Rect, pixels: Vec2, size: Size, pixels_per_point: f32) -> Placed {
+        // egui rounds to this, so a room that ends with a pixel can seem to end
+        // a little before.
+        let room = room.expand(GUI_ROUNDING);
         // Between pixels, the picture would blend with what is beside it.
         let room = Rect::from_min_max(
             (room.min * pixels_per_point).ceil() / pixels_per_point,
@@ -170,6 +174,8 @@ pub fn part(at: Rect, outer: Area, inner: Area) -> Rect {
 
 #[cfg(test)]
 mod tests {
+    use eframe::egui::emath::GuiRounding;
+
     use super::*;
 
     const MIDDLE: Vec2 = Vec2::splat(0.5);
@@ -229,6 +235,29 @@ mod tests {
                     (edge - edge.round()).abs() < 1e-3,
                     "{edge} is between pixels"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_room_as_large_as_the_picture_has_all_of_its_pixels() {
+        let picture = Vec2::new(1920.0, 1080.0);
+        for hundredths in 100..=400 {
+            let scale = hundredths as f32 / 100.0;
+            // 40 as below the bar.
+            for top in [0.0, 40.0] {
+                let min = Pos2::new(0.0, (top * scale).round());
+                let room = Rect::from_min_size(min / scale, picture / scale);
+                for room in [room, room.round_ui()] {
+                    for size in [Size::Fit, Size::Fill, Size::Same] {
+                        let placed = Placed::new(room, picture, size, scale);
+                        let shown = placed.shown(MIDDLE);
+                        let at = (shown.min * scale, shown.size() * scale);
+                        let off = (at.0 - min).length().max((at.1 - picture).length());
+                        assert!(off < 0.01, "{size:?} at {scale}: {at:?}");
+                        assert!(placed.is_whole(area(0, 1920)), "{size:?} at {scale}");
+                    }
+                }
             }
         }
     }
