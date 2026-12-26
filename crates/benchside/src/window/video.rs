@@ -82,7 +82,7 @@ impl Pump {
     /// `repaint` runs after every upload.
     fn start(
         queue: wgpu::Queue,
-        uploader: Uploader,
+        mut uploader: Uploader,
         picture: Arc<Picture>,
         repaint: Notify,
     ) -> Pump {
@@ -112,10 +112,13 @@ impl Pump {
                         continue;
                     };
                     let arrived = frame.done_at;
-                    uploader.write(&queue, &frame.data, first, rows);
+                    let written = uploader.write(&frame.data, first, rows);
                     // The session needs it to close, see `Uploader::submit`.
                     drop(frame);
-                    uploader.submit(&queue);
+                    let Some(written) = written else {
+                        continue;
+                    };
+                    uploader.submit(&queue, written);
                     (before, last) = (last, seen);
                     *up.lock().unwrap() = Uploaded { seq: seen, arrived };
                     repaint();
@@ -458,9 +461,8 @@ mod tests {
         let frame: Vec<u8> = (0..12 * 24)
             .flat_map(|i| [if i % 5 == 0 { 235 } else { 16 }, 128])
             .collect();
-        let (renderer, uploader) = Renderer::new(&device, RGB, (12, 24));
-        uploader.write(&queue, &frame, 0, 24);
-        uploader.submit(&queue);
+        let (renderer, mut uploader) = Renderer::new(&device, RGB, (12, 24));
+        gpu::upload(&mut uploader, &queue, &frame, 0, 24);
         let mut resources = CallbackResources::default();
         resources.insert(Resources {
             renderer,

@@ -3,6 +3,7 @@
 
 use device::bars::Area;
 use eframe::egui_wgpu::wgpu;
+use eframe::egui_wgpu::wgpu::util::StagingBelt;
 
 /// Shows the picture of one stream.
 pub struct Renderer {
@@ -22,6 +23,9 @@ pub struct Uploader {
     yuy2: wgpu::Texture,
     rgb: wgpu::TextureView,
     convert: Step,
+    /// `Queue::write_texture` takes new memory each time, which costs more than
+    /// the copy on macOS.
+    buffers: StagingBelt,
 }
 
 /// As in `scale.wgsl`: left and top, width and height of what shows, the first
@@ -96,11 +100,13 @@ impl Renderer {
                 wgpu::BindingResource::Sampler(&linear),
             ],
         );
+        let whole = padded(&yuy2) * height;
         let uploader = Uploader {
             device: device.clone(),
             yuy2,
             rgb,
             convert,
+            buffers: StagingBelt::new(device.clone(), whole.into()),
         };
         (Renderer { scale, params }, uploader)
     }
@@ -146,11 +152,31 @@ impl Uploader {
         self.yuy2.height()
     }
 
-    /// Rows `first..first + rows` of `frame`, for the next [`Uploader::submit`].
-    pub fn write(&self, queue: &wgpu::Queue, frame: &[u8], first: u32, rows: u32) {
+    /// Rows `first..first + rows` of `frame`, for [`Uploader::submit`]. None once
+    /// the device is lost.
+    pub fn write(&mut self, frame: &[u8], first: u32, rows: u32) -> Option<wgpu::CommandEncoder> {
         let row = self.yuy2.width() * 4;
         let bytes = (first * row) as usize..((first + rows) * row) as usize;
-        queue.write_texture(
+        let padded = padded(&self.yuy2);
+        let size = wgpu::BufferSize::new((padded * rows).into()).expect("some rows");
+        let align = wgpu::BufferSize::new(wgpu::COPY_BUFFER_ALIGNMENT).unwrap();
+        let buffer = self.buffers.allocate(size, align);
+        let mut to = buffer.get_mapped_range_mut().ok()?;
+        for (i, from) in frame[bytes].chunks_exact(row as usize).enumerate() {
+            let at = i * padded as usize;
+            to.slice(at..at + from.len()).copy_from_slice(from);
+        }
+        drop(to);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: buffer.buffer(),
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: buffer.offset(),
+                    bytes_per_row: Some(padded),
+                    rows_per_image: None,
+                },
+            },
             wgpu::TexelCopyTextureInfo {
                 texture: &self.yuy2,
                 mip_level: 0,
@@ -161,26 +187,21 @@ impl Uploader {
                 },
                 aspect: wgpu::TextureAspect::All,
             },
-            &frame[bytes],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(row),
-                rows_per_image: None,
-            },
             wgpu::Extent3d {
                 width: self.yuy2.width(),
                 height: rows,
                 depth_or_array_layers: 1,
             },
         );
+        self.buffers.finish();
+        Some(encoder)
     }
 
     /// Every later submit shows what was written, an earlier one nothing of it.
     /// Runs callbacks of the device, also the one that closes the session when it
     /// is lost: hold nothing that the session waits for.
-    pub fn submit(&self, queue: &wgpu::Queue) {
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+    pub fn submit(&mut self, queue: &wgpu::Queue, mut written: wgpu::CommandEncoder) {
+        let mut pass = written.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("convert"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &self.rgb,
@@ -195,8 +216,14 @@ impl Uploader {
         });
         self.convert.draw(&mut pass);
         drop(pass);
-        queue.submit([encoder.finish()]);
+        queue.submit([written.finish()]);
+        self.buffers.recall();
     }
+}
+
+/// The bytes from one row to the next in a buffer that is copied to `yuy2`.
+fn padded(yuy2: &wgpu::Texture) -> u32 {
+    (yuy2.width() * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
 }
 
 impl Step {
@@ -281,6 +308,17 @@ pub mod tests {
         render_part(frame, size, area, all, false, out)
     }
 
+    pub fn upload(
+        uploader: &mut Uploader,
+        queue: &wgpu::Queue,
+        frame: &[u8],
+        first: u32,
+        rows: u32,
+    ) {
+        let written = uploader.write(frame, first, rows).unwrap();
+        uploader.submit(queue, written);
+    }
+
     fn render_part(
         frame: &[u8],
         size: (u32, u32),
@@ -290,9 +328,8 @@ pub mod tests {
         out: (u32, u32),
     ) -> Vec<[u8; 4]> {
         let (device, queue) = device();
-        let (r, uploader) = Renderer::new(&device, RGB, size);
-        uploader.write(&queue, frame, 0, size.1);
-        uploader.submit(&queue);
+        let (r, mut uploader) = Renderer::new(&device, RGB, size);
+        upload(&mut uploader, &queue, frame, 0, size.1);
         r.show(&queue, area, visible, [out.0 as f32, out.1 as f32], repeat);
         let encoder = device.create_command_encoder(&Default::default());
         read(&device, &queue, encoder, out, |pass| r.draw(pass))
@@ -384,6 +421,37 @@ pub mod tests {
     fn near(got: [u8; 4], want: [u8; 3]) {
         let off = (0..3).map(|i| got[i].abs_diff(want[i])).max().unwrap();
         assert!(off <= 2, "{got:?} is not {want:?}");
+    }
+
+    #[test]
+    fn rows_that_go_up_later_replace_those_before() {
+        let (device, queue) = device();
+        // The bytes of a row are padded for the first and not for the second.
+        for width in [12, 128] {
+            let of = |n: usize| -> Vec<u8> {
+                let bytes = 0..width as usize * 20 * 2;
+                bytes.map(|i| (i * 7 + n * 90) as u8).collect()
+            };
+            let row = width as usize * 2;
+            let (r, mut uploader) = Renderer::new(&device, RGB, (width, 20));
+            let mut all = of(0);
+            upload(&mut uploader, &queue, &all, 0, 20);
+            for (n, (first, rows)) in [(16, 4), (0, 16), (3, 1), (0, 20), (19, 1)]
+                .into_iter()
+                .enumerate()
+            {
+                let newer = of(n + 1);
+                let bytes = first * row..(first + rows) * row;
+                all[bytes.clone()].copy_from_slice(&newer[bytes]);
+                upload(&mut uploader, &queue, &newer, first as u32, rows as u32);
+            }
+            let (area, visible) = (whole(width, 20), [0.0, 0.0, width as f32, 20.0]);
+            r.show(&queue, area, visible, [width as f32, 20.0], true);
+            let encoder = device.create_command_encoder(&Default::default());
+            let seen = read(&device, &queue, encoder, (width, 20), |pass| r.draw(pass));
+            let want = render_part(&all, (width, 20), area, visible, true, (width, 20));
+            assert_eq!(seen, want);
+        }
     }
 
     #[test]
