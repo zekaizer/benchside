@@ -244,20 +244,15 @@ fn settings(picture: &Picture) -> String {
     )
 }
 
-/// The running owners of this version, and what is wrong with the others. Only
-/// as far as the one that has the `wanted` device, if that answers.
+/// The running owners of this version, and what is wrong with the others. Once one
+/// that has the `wanted` device has answered, the others have less time to.
 fn owners(wanted: Option<&str>) -> Result<(Vec<Client<Stream>>, Vec<ipc::Error>), String> {
-    let answers = ipc::local::owners().map_err(|e| format!("cannot look for Benchside: {e}"))?;
+    let has = |a: &About| wanted.is_some() && serial(a) == wanted;
+    let answers = ipc::local::owners(has).map_err(|e| format!("cannot look for Benchside: {e}"))?;
     let (mut clients, mut errors) = (Vec::new(), Vec::new());
     for answer in answers {
         match answer {
-            Ok(client) => {
-                let found = wanted.is_some() && serial(client.about()) == wanted;
-                clients.push(client);
-                if found {
-                    break;
-                }
-            }
+            Ok(client) => clients.push(client),
             Err(e) => errors.push(e),
         }
     }

@@ -54,7 +54,7 @@ impl Holder {
         };
         let (advice, repaint) = (self.advice.clone(), self.repaint.clone());
         thread::spawn(move || {
-            while let Ok(owners) = ipc::local::owners() {
+            while let Ok(owners) = ipc::local::owners(|_| false) {
                 let (mut found, mut hangs) = (None, false);
                 for owner in owners {
                     match owner {

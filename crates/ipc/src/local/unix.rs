@@ -168,7 +168,13 @@ impl Drop for Place {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
     use super::*;
+    use crate::Error;
+    use crate::local::tests::Numbered;
+    use crate::local::{Server, greet};
 
     #[test]
     fn a_directory_open_to_others_is_not_used() {
@@ -210,5 +216,24 @@ mod tests {
         assert!(owners.len() == 1 && owners[0].connect().is_ok());
         drop(listener);
         assert_eq!(place.sockets().unwrap(), [] as [PathBuf; 0]);
+    }
+
+    #[test]
+    fn once_the_owner_looked_for_has_answered_the_others_get_little_time() {
+        let place = Place::for_test("others");
+        let _server = Server::at(&place, Arc::new(Numbered(5))).unwrap();
+        // As if of another process, which hangs.
+        let path = place.directory.join("1.sock");
+        let _hangs = UnixListener::bind(&path).unwrap();
+        let begun = Instant::now();
+        let answers = greet(&place, Duration::from_secs(3), |a| a.pid == 5).unwrap();
+        let answers: Vec<_> = answers.map(|a| a.map(|c| c.about().pid)).collect();
+        let took = begun.elapsed();
+        fs::remove_file(&path).unwrap();
+        assert!(
+            matches!(answers[..], [Ok(5), Err(Error::Silent { process: 1 })]),
+            "{answers:?}"
+        );
+        assert!(took < Duration::from_secs(2), "{took:?}");
     }
 }
