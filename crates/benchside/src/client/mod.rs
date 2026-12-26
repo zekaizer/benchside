@@ -352,18 +352,20 @@ fn name(owner: &About) -> String {
     }
 }
 
-/// Lines about what the list of the `running` owners does not have.
-fn missing(running: &[&About], others: &[ipc::Error]) -> Vec<String> {
-    if running.is_empty() && others.is_empty() {
-        return vec![NONE_RUNNING.into()];
+/// Lines about what the list of the `running` owners does not have. An error if only
+/// the `others` run: the empty list would say that none does.
+fn missing(running: &[&About], others: &[ipc::Error]) -> Result<Vec<String>, String> {
+    match (running, others) {
+        ([], []) => Ok(vec![NONE_RUNNING.into()]),
+        ([], [first, ..]) => Err(first.to_string()),
+        _ => Ok(others.iter().map(|e| format!("benchside: {e}")).collect()),
     }
-    others.iter().map(|e| format!("benchside: {e}")).collect()
 }
 
 fn devices(json: bool) -> Result<(), String> {
     let (clients, errors) = owners(None)?;
     let abouts: Vec<&About> = clients.iter().map(Client::about).collect();
-    for line in missing(&abouts, &errors) {
+    for line in missing(&abouts, &errors)? {
         eprintln!("{line}");
     }
     if json {
@@ -914,14 +916,13 @@ mod tests {
     #[test]
     fn a_list_without_devices_says_why() {
         let hangs = [ipc::Error::Silent { process: 77 }];
-        let why = "benchside: the Benchside with process 77 does not answer";
-        assert_eq!(missing(&[], &hangs), [why]);
-        assert_eq!(missing(&[&about(None)], &hangs), [why]);
-        assert_eq!(missing(&[&about(None)], &[]), [""; 0]);
-        assert_eq!(
-            missing(&[], &[]),
-            ["no Benchside of this user is running: open it, or start `benchside serve`"]
-        );
+        let why = "the Benchside with process 77 does not answer";
+        let line = format!("benchside: {why}");
+        assert_eq!(missing(&[&about(None)], &hangs), Ok(vec![line]));
+        assert_eq!(missing(&[&about(None)], &[]), Ok(vec![]));
+        let none = "no Benchside of this user is running: open it, or start `benchside serve`";
+        assert_eq!(missing(&[], &[]), Ok(vec![none.into()]));
+        assert_eq!(missing(&[], &hangs), Err(why.into()));
     }
 
     #[test]
