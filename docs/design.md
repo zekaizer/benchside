@@ -150,9 +150,9 @@ In the View menu.
 
 Only the active window drives a target. Its keys go there wherever the pointer is,
 unless a text field has the focus or a menu is open. Its mouse does over the
-picture. The click that activates the window is not passed on, because it is meant
-for the window: a press within 0.2 seconds after the window became active counts as
-that click.
+picture, and a press there takes the focus from a text field. The click that
+activates the window is not passed on, because it is meant for the window: a press
+within 0.2 seconds after the window became active counts as that click.
 
 ## The pointer over the picture
 
