@@ -1,7 +1,8 @@
 # Scripts
 
-The Benchside that has the device also takes commands from scripts of the same
-user, and so from any program of that user. It is the window, or `benchside serve`
+The Benchside that has the device also takes commands from scripts of the user who
+started it, and so from any program of that user. Under `sudo` that is the one who ran
+`sudo`. Commands of other users do not find it. It is the window, or `benchside serve`
 where no window is wanted:
 
 ```sh
