@@ -160,8 +160,10 @@ pub fn run(command: Command, wanted: Option<&str>) -> Result<Done, String> {
             owner.window_input(state == Switch::On).map_err(failed)?;
         }
         Command::Wait { until, parts, look } => {
+            let unmet = unmet(&until);
             let waited = owner.wait(wait(until, parts, &look)?).map_err(failed)?;
-            return ended(&waited, look.save.as_deref(), false);
+            let why = why_not(&waited, unmet.as_deref());
+            return ended(&waited, look.save.as_deref(), why);
         }
         Command::State { json } => {
             let state = owner.state().map_err(failed)?;
@@ -449,29 +451,46 @@ fn kept(look: &Look, crop: bool) -> Result<Keep, String> {
 fn acted_on(acted: &Acted, then: &Then) -> Result<Done, String> {
     match &acted.waited {
         None => Ok(Done::Yes),
-        Some(waited) => ended(waited, then.look.save.as_deref(), true),
+        Some(waited) => ended(waited, then.look.save.as_deref(), told(waited)),
     }
 }
 
+/// Like [`why_not`], for a wait behind an input.
+fn told(waited: &Waited) -> Option<String> {
+    let why = why_not(waited, None)?;
+    Some(format!("{why}; the target has the input"))
+}
+
+/// What the picture is like if the time of this wait is over.
+fn unmet(until: &WaitFor) -> Option<String> {
+    let (how, png) = match until {
+        WaitFor::Match { png, .. } => ("does not look like", png),
+        WaitFor::Differ { png, .. } => ("still looks like", png),
+        _ => return None,
+    };
+    let png = match png.as_os_str() == "-" {
+        true => "the PNG".into(),
+        false => png.display().to_string(),
+    };
+    Some(format!("the picture {how} {png}"))
+}
+
 /// For the person or program that asked; nothing if there is nothing to add.
-/// `input`: one was sent before.
-fn why_not(ended: &Ended, input: bool) -> Option<String> {
-    let why = match ended {
+/// `unmet`: from [`unmet`].
+fn why_not(waited: &Waited, unmet: Option<&str>) -> Option<String> {
+    Some(match &waited.ended {
         Ended::Met => return None,
         Ended::Unchanged => "nothing changed".to_owned(),
-        Ended::Over { moved } if moved.is_empty() => match input {
-            true => "the time is over".to_owned(),
-            false => return None,
+        Ended::Over { moved } if moved.is_empty() => match unmet {
+            Some(unmet) if waited.changed.is_empty() => format!("the time is over: {unmet}"),
+            // It does differ from the PNG, but not for long enough.
+            _ => "the time is over".to_owned(),
         },
         Ended::Over { moved } => format!(
             "the picture does not come to rest: it still changes at {}. \
              --ignore leaves out what always moves, --region names what to look at",
             moved.iter().map(numbers).collect::<Vec<_>>().join(" ")
         ),
-    };
-    Some(match input {
-        true => format!("{why}; the target has the input"),
-        false => why,
     })
 }
 
@@ -619,12 +638,12 @@ fn read_until(
     Ok(Done::Yes)
 }
 
-/// `file`: for the last picture. `input`: one was sent before.
-fn ended(waited: &Waited, file: Option<&Path>, input: bool) -> Result<Done, String> {
+/// `file`: for the last picture. `why`: it was not met.
+fn ended(waited: &Waited, file: Option<&Path>, why: Option<String>) -> Result<Done, String> {
     for part in &waited.changed {
         tell_beside(file.unwrap_or(Path::new("")), &numbers(part))?;
     }
-    if let Some(why) = why_not(&waited.ended, input) {
+    if let Some(why) = why {
         eprintln!("{why}");
     }
     match (file, &waited.last) {
@@ -938,7 +957,7 @@ mod tests {
                     changed: vec![],
                 },
                 Some(&file),
-                false,
+                None,
             );
             let written = fs::read(&file);
             let _ = fs::remove_file(&file);
@@ -949,35 +968,75 @@ mod tests {
             ended: over,
             last: None,
         };
-        assert_eq!(ended(&nothing, Some(&file), false), Ok(Done::TimedOut));
+        assert_eq!(ended(&nothing, Some(&file), None), Ok(Done::TimedOut));
         assert!(!file.exists());
+    }
+
+    fn over(moved: &[Region], changed: &[Region]) -> Waited {
+        Waited {
+            ended: Ended::Over {
+                moved: moved.to_vec(),
+            },
+            last: None,
+            changed: changed.to_vec(),
+        }
     }
 
     #[test]
     fn a_wait_that_was_not_met_says_why() {
         let part = region("1,2,3,4").unwrap();
-        let over = |moved| Ended::Over { moved };
-        assert_eq!(why_not(&Ended::Met, true), None);
-        assert_eq!(why_not(&over(vec![]), false), None, "nothing to add");
-        for (ended, input, words) in [
-            (
-                Ended::Unchanged,
-                true,
-                &["nothing changed", "has the input"][..],
-            ),
-            (Ended::Unchanged, false, &["nothing changed"]),
-            (
-                over(vec![part, part]),
-                true,
-                &["1,2,3,4 1,2,3,4", "--ignore", "has the input"],
-            ),
-            (over(vec![part]), false, &["1,2,3,4", "--ignore"]),
-            (over(vec![]), true, &["has the input"]),
+        let unchanged = Waited {
+            ended: Ended::Unchanged,
+            ..over(&[], &[])
+        };
+        let moving = over(&[part, part], &[part]);
+        let moves = "the picture does not come to rest: it still changes at 1,2,3,4 1,2,3,4. \
+                     --ignore leaves out what always moves, --region names what to look at";
+        for (waited, why) in [
+            (unchanged, "nothing changed"),
+            (moving, moves),
+            (over(&[], &[]), "the time is over"),
         ] {
-            let why = why_not(&ended, input).unwrap();
-            assert!(words.iter().all(|w| why.contains(w)), "{why}");
-            assert_eq!(why.contains("has the input"), input, "{why}");
+            assert_eq!(why_not(&waited, None).as_deref(), Some(why));
+            let behind_input = format!("{why}; the target has the input");
+            assert_eq!(told(&waited), Some(behind_input));
         }
+        let met = Waited {
+            ended: Ended::Met,
+            ..over(&[], &[])
+        };
+        assert_eq!((why_not(&met, None), told(&met)), (None, None));
+    }
+
+    #[test]
+    fn a_wait_with_a_png_says_what_the_picture_is_like_at_the_end() {
+        let part = region("1,2,3,4").unwrap();
+        let why = |line: &str, waited: &Waited| {
+            let line = format!("benchside wait {line}");
+            let cli = <crate::args::Cli as clap::Parser>::parse_from(line.split(' '));
+            let Some(Command::Wait { until, .. }) = cli.command else {
+                panic!("not a wait");
+            };
+            why_not(waited, unmet(&until).as_deref()).unwrap_or_default()
+        };
+        for (line, picture) in [
+            ("match a.png", ": the picture does not look like a.png"),
+            ("match -", ": the picture does not look like the PNG"),
+            ("differ b/a.png", ": the picture still looks like b/a.png"),
+            (
+                "differ - --still 1s",
+                ": the picture still looks like the PNG",
+            ),
+            ("stable 1s", ""),
+        ] {
+            let expected = format!("the time is over{picture}");
+            assert_eq!(why(line, &over(&[], &[])), expected, "{line}");
+        }
+        // It differs, but only since a moment ago.
+        let late = why("differ a.png --still 1s", &over(&[], &[part]));
+        assert_eq!(late, "the time is over");
+        let moving = why("differ a.png --still 1s", &over(&[part], &[part]));
+        assert!(moving.contains("does not come to rest"), "{moving}");
     }
 
     #[test]
