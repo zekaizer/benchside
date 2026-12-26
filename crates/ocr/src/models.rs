@@ -13,7 +13,7 @@ use rten_tensor::NdTensor;
 use rten_tensor::prelude::*;
 
 use crate::Area;
-use crate::find::spread;
+use crate::find::{ink, spread};
 use crate::page::{Eyes, Letter, Read, Steps};
 
 /// A file that has to be installed.
@@ -71,7 +71,8 @@ pub enum Script {
     Any,
     /// Reads every text once, but Latin letters a bit worse.
     Korean,
-    /// Reads every text once, but Korean as something else.
+    /// Reads a text twice if the model for Latin leaves a part of it out, as it does
+    /// with Korean. A short Korean word can still be read as something else.
     Latin,
 }
 
@@ -100,9 +101,21 @@ fn failed(error: impl fmt::Display) -> Error {
 
 pub struct Models {
     finder: Model,
-    reader: Reader,
-    /// Reads again what has no Korean, as it is better at Latin.
-    again: Option<Reader>,
+    readers: Readers,
+}
+
+/// Those that a [`Script`] needs.
+enum Readers {
+    /// The one for Latin is better at a text without Korean.
+    Any {
+        korean: Reader,
+        latin: Reader,
+    },
+    Korean(Reader),
+    Latin {
+        latin: Reader,
+        korean: Reader,
+    },
 }
 
 impl Models {
@@ -111,16 +124,18 @@ impl Models {
         let finder = model(folder, FINDER)?;
         let korean = || Reader::open(folder, KOREAN, KOREAN_LETTERS);
         let latin = || Reader::open(folder, LATIN, LATIN_LETTERS);
-        let (reader, again) = match script {
-            Script::Any => (korean()?, Some(latin()?)),
-            Script::Korean => (korean()?, None),
-            Script::Latin => (latin()?, None),
+        let readers = match script {
+            Script::Any => Readers::Any {
+                korean: korean()?,
+                latin: latin()?,
+            },
+            Script::Korean => Readers::Korean(korean()?),
+            Script::Latin => Readers::Latin {
+                latin: latin()?,
+                korean: korean()?,
+            },
         };
-        Ok(Models {
-            finder,
-            reader,
-            again,
-        })
+        Ok(Models { finder, readers })
     }
 }
 
@@ -226,6 +241,44 @@ impl Reader {
     }
 }
 
+fn has_korean(read: &Read) -> bool {
+    read.letters.iter().any(|l| hangul(l.letter))
+}
+
+/// How far a letter reaches to either side of its middle, as a share of the height of
+/// its line.
+const REACH: f32 = 0.45;
+/// The columns of pixels with ink that no letter reaches, as a share of the same: from
+/// here on a part of the line was left out.
+const LEFT_OUT: f32 = 0.1;
+
+/// Reads `line` with the model for `latin`, and with the one for `korean` if the first
+/// leaves a part of it out.
+fn latin_first(
+    line: &RgbImage,
+    latin: impl Fn(&RgbImage) -> Result<Read, Error>,
+    korean: impl Fn(&RgbImage) -> Result<Read, Error>,
+) -> Result<Read, Error> {
+    let read = latin(line)?;
+    let high = line.height() as f32;
+    let letters = || read.letters.iter().filter(|l| !l.letter.is_whitespace());
+    let ink = ink(line, false);
+    let has_ink = |x: usize| {
+        ink.iter()
+            .skip(x)
+            .step_by(line.width() as usize)
+            .any(|&i| i)
+    };
+    let is_reached = |x: usize| letters().any(|l| (l.at - x as f32).abs() <= REACH * high);
+    let columns = 0..line.width() as usize;
+    let left_out = columns.filter(|&x| has_ink(x) && !is_reached(x)).count();
+    if (left_out as f32) < LEFT_OUT * high {
+        return Ok(read);
+    }
+    let again = korean(line)?;
+    Ok(if has_korean(&again) { again } else { read })
+}
+
 /// The list in the description of a model, which has a letter per line. None for what
 /// is more than one character.
 fn listed(description: &str) -> Vec<Option<char>> {
@@ -327,11 +380,17 @@ impl Eyes for Models {
     }
 
     fn read(&self, lines: &[RgbImage]) -> Result<Vec<Read>, Error> {
-        each(lines, |line| {
-            let read = self.reader.read(line)?;
-            match &self.again {
-                Some(again) if !read.letters.iter().any(|l| hangul(l.letter)) => again.read(line),
-                _ => Ok(read),
+        each(lines, |line| match &self.readers {
+            Readers::Any { korean, latin } => {
+                let read = korean.read(line)?;
+                match has_korean(&read) {
+                    true => Ok(read),
+                    false => latin.read(line),
+                }
+            }
+            Readers::Korean(korean) => korean.read(line),
+            Readers::Latin { latin, korean } => {
+                latin_first(line, |l| latin.read(l), |l| korean.read(l))
             }
         })
     }
@@ -402,6 +461,7 @@ fn listed_in_json(description: &str) -> Vec<Option<char>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::find::tests::write;
 
     #[test]
     fn the_letters_can_be_listed_in_json() {
@@ -456,6 +516,66 @@ mod tests {
         let read: Vec<_> = read.unwrap().iter().map(|r| r.confidence as u32).collect();
         assert_eq!(read, (1..=9).collect::<Vec<_>>());
         assert!(each(&lines, |_| Err(failed("no"))).is_err());
+    }
+
+    /// A line with five letters of [`write`], which are 8 pixels apart.
+    fn five_letters() -> RgbImage {
+        let mut line = RgbImage::new(48, 16);
+        write(&mut line, (4, 2), 12, 5);
+        line
+    }
+
+    /// Each letter with the place of its middle.
+    fn read_as(letters: &[(char, f32)]) -> Result<Read, Error> {
+        let letters = letters.iter().map(|&(letter, at)| Letter { letter, at });
+        Ok(Read {
+            letters: letters.collect(),
+            confidence: 1.0,
+            steps: Steps::default(),
+        })
+    }
+
+    fn text_of(read: Result<Read, Error>) -> String {
+        read.unwrap().letters.iter().map(|l| l.letter).collect()
+    }
+
+    #[test]
+    fn a_line_is_read_again_if_the_model_for_latin_leaves_ink_out() {
+        let korean = |_: &RgbImage| read_as(&[('가', 11.0), ('U', 31.0), ('S', 39.0)]);
+        let none = |_: &RgbImage| read_as(&[]);
+        assert_eq!(text_of(latin_first(&five_letters(), none, korean)), "가US");
+        let spaces = [
+            (' ', 7.0),
+            (' ', 15.0),
+            (' ', 23.0),
+            ('U', 31.0),
+            ('S', 39.0),
+        ];
+        let some = |_: &RgbImage| read_as(&spaces);
+        assert_eq!(text_of(latin_first(&five_letters(), some, korean)), "가US");
+    }
+
+    #[test]
+    fn a_line_without_korean_keeps_what_the_model_for_latin_read() {
+        let latin = |_: &RgbImage| read_as(&[('U', 31.0), ('S', 39.0)]);
+        let korean = |_: &RgbImage| read_as(&[('V', 31.0), ('5', 39.0)]);
+        assert_eq!(text_of(latin_first(&five_letters(), latin, korean)), "US");
+    }
+
+    #[test]
+    fn a_line_is_read_once_if_every_letter_was_read() {
+        let all = [
+            ('a', 7.0),
+            ('b', 15.0),
+            ('c', 23.0),
+            ('d', 31.0),
+            ('e', 39.0),
+        ];
+        let latin = |_: &RgbImage| read_as(&all);
+        let never = |_: &RgbImage| Err(failed("read twice"));
+        assert_eq!(text_of(latin_first(&five_letters(), latin, never)), "abcde");
+        let empty = RgbImage::new(48, 16);
+        assert_eq!(text_of(latin_first(&empty, |_| read_as(&[]), never)), "");
     }
 
     #[test]

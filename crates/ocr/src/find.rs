@@ -286,7 +286,7 @@ pub fn spread(
 
 /// The pixels that belong to letters, by their brightness or also by their `colours`.
 /// These run into what is beside a letter, as a picture has fewer of them than pixels.
-fn ink(picture: &RgbImage, colours: bool) -> Vec<bool> {
+pub fn ink(picture: &RgbImage, colours: bool) -> Vec<bool> {
     let (width, height) = (picture.width() as usize, picture.height() as usize);
     let brightness = brightness(picture);
     let behind = commonest(&brightness);
