@@ -138,7 +138,9 @@ jobs:
             libasound2-dev libvulkan1 mesa-vulkan-drivers
 
       - name: Test
-        run: cargo test --locked --workspace
+        run: |
+          cargo test --locked --workspace
+          cargo test --locked -p device --features pretend pretend
 
   # Like the program for Windows, its tests are built on Linux.
   build-windows-tests:

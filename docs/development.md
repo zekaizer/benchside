@@ -18,6 +18,20 @@ To check a device without a window, run `cargo run --release -p device
 presses Shift; `listen -- 10 0.5` plays the target's sound for 10 seconds at
 half volume.
 
+Without a device, build with `--features pretend` and set `BENCHSIDE_PRETEND`: the
+window, `serve` and the commands then use a device that is not there. The variable is
+empty or has words with commas between them for what is wrong with the device, such as
+`no-signal,unseen`; `crates/device/src/pretend.rs` lists them. Released programs do
+not have this feature.
+
+`tools/window.py` opens the window that way on a Linux display that nobody sees, clicks and
+types in it, runs commands and saves pictures. It needs [uv](https://docs.astral.sh/uv/),
+Xvfb and Mesa's software Vulkan driver. This opens the Send menu:
+
+```sh
+tools/window.py /tmp/window click:740,20 shot:send
+```
+
 | Crate | Holds |
 |---|---|
 | `benchside` | The window, `serve` and the command line |

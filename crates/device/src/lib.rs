@@ -8,6 +8,8 @@ pub mod driver;
 pub mod input;
 mod nanokvm;
 pub mod picture;
+#[cfg(feature = "pretend")]
+mod pretend;
 pub mod sound;
 pub mod text;
 
@@ -342,6 +344,10 @@ impl Device {
     /// Look for the `wanted` device and use it. Once one is in use it is kept,
     /// whatever is plugged in later.
     pub fn start(wanted: Wanted, memory: impl Memory + 'static, notify: Notify) -> Device {
+        #[cfg(feature = "pretend")]
+        if let Some(bus) = pretend::Pretended::wanted(&notify) {
+            return Device::on(bus, wanted, Box::new(memory), notify);
+        }
         let bus = nanokvm::Attached {
             notify: notify.clone(),
             link: input::Link::default(),

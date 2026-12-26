@@ -5,6 +5,10 @@ edition = "2024"
 license.workspace = true
 description = "One NanoKVM-USB in use, without a UI: choosing and opening it, reconnecting, its newest picture, its sound and its input"
 
+[features]
+# A device that is not there can be used, see docs/development.md. Not for others.
+pretend = []
+
 [dependencies]
 ch9329 = { path = "../ch9329" }
 diag = { path = "../diag" }

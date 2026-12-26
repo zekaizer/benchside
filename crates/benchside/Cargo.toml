@@ -5,6 +5,10 @@ edition = "2024"
 license.workspace = true
 description = "Desktop client for NanoKVM-USB"
 
+[features]
+# A device that is not there can be used, see docs/development.md. Not for others.
+pretend = ["device/pretend"]
+
 [dependencies]
 arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 bytemuck = "1.25.2"
