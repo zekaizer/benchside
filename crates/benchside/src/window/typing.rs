@@ -97,9 +97,12 @@ impl Typing {
             self.refused = None;
         }
         let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        // Only the first click of several: it changes what the button does.
+        let again = button.double_clicked() || button.triple_clicked();
+        let clicked = button.clicked() && !again;
         match self.work {
-            Some(_) if button.clicked() => self.stop(),
-            None if entered || button.clicked() => self.start(gate, input),
+            Some(_) if clicked => self.stop(),
+            None if entered || clicked => self.start(gate, input),
             _ => {}
         }
         if let Some(why) = &self.refused {
@@ -228,7 +231,7 @@ fn type_all(
 mod tests {
     use super::*;
     use device::input::{Ch343, Chip};
-    use eframe::egui::{Context, Id, Popup, Pos2, RawInput};
+    use eframe::egui::{Context, Id, PointerButton, Popup, PopupCloseBehavior, Pos2, RawInput};
 
     /// The field for the text, in an open menu.
     struct Menu {
@@ -283,11 +286,73 @@ mod tests {
                 let id = Id::unique("menu");
                 Popup::new(id, ui.ctx().clone(), Pos2::ZERO, ui.layer_id())
                     .open_memory(None)
+                    .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| self.typing.show(ui, &self.gate, &self.input));
                 open = Popup::is_any_open(ui.ctx());
             });
             output.textures_delta.clear();
             open
+        }
+
+        /// On the button beside the field.
+        fn click(&mut self) {
+            let area = self.ctx.memory(|m| m.area_rect(Id::unique("menu")));
+            let area = area.expect("the menu was drawn");
+            let pos = Pos2::new(area.right() - 20.0, area.center().y);
+            self.frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.frame(vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                }]);
+            }
+        }
+
+        /// As if a text was being typed. Returns how to end it.
+        fn works(&mut self) -> (Arc<Progress>, mpsc::Sender<News>) {
+            let progress = Arc::<Progress>::default();
+            let (ended, end) = mpsc::channel();
+            self.typing.work = Some(Work {
+                total: 7,
+                progress: progress.clone(),
+                end,
+            });
+            (progress, ended)
+        }
+    }
+
+    #[test]
+    fn a_double_click_on_stop_does_not_type_the_text_again() {
+        let mut menu = Menu::new();
+        menu.typing.text = "hunter2".into();
+        let (progress, ended) = menu.works();
+        menu.frame(vec![]);
+        menu.frame(vec![]);
+        menu.click();
+        assert!(progress.stop.load(Ordering::Relaxed));
+        ended.send(News::Stopped { typed: 3, total: 7 }).unwrap();
+        menu.frame(vec![]);
+        assert!(menu.typing.work.is_none());
+        menu.click();
+        assert!(menu.typing.work.is_none(), "it is typed from its start");
+    }
+
+    #[test]
+    fn a_double_click_on_type_does_not_stop_the_text() {
+        // Frames of 1/60 s between the clicks, and whether the second one stops it.
+        for (frames, stops) in [(3, false), (30, true)] {
+            let mut menu = Menu::new();
+            menu.frame(vec![]);
+            menu.frame(vec![]);
+            menu.click();
+            let (progress, _ended) = menu.works();
+            for _ in 0..frames {
+                menu.frame(vec![]);
+            }
+            menu.click();
+            assert_eq!(progress.stop.load(Ordering::Relaxed), stops, "{frames}");
         }
     }
 
