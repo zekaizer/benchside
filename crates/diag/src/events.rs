@@ -5,8 +5,9 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use tracing::field::{Field, Visit};
@@ -63,13 +64,81 @@ impl Log {
     }
 }
 
+/// Bytes of lines that wait to be written. More are left out.
+const MAX_WAITING: usize = 1 << 20;
+/// The longest wait for the last lines.
+const LAST_WITHIN: Duration = Duration::from_secs(1);
+
+/// Writes lines from a thread of its own, so that an output that nobody reads
+/// holds up no event. Dropping it waits for the last lines, but not for long.
+pub struct Sink(Arc<Lines>);
+
+#[derive(Default)]
+struct Lines {
+    state: Mutex<Waiting>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Waiting {
+    lines: Vec<u8>,
+    /// Some that are not in `lines` any more are being written.
+    writing: bool,
+    closed: bool,
+}
+
+impl Sink {
+    pub fn new(mut out: impl Write + Send + 'static) -> Sink {
+        let lines = Arc::new(Lines::default());
+        let sink = Sink(lines.clone());
+        thread::spawn(move || {
+            while let Some(next) = lines.next() {
+                // A failing output loses them; the log still has the events.
+                let _ = out.write_all(&next);
+            }
+        });
+        sink
+    }
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap();
+        state.closed = true;
+        self.0.changed.notify_all();
+        let left = |s: &mut Waiting| s.writing || !s.lines.is_empty();
+        let _ = self.0.changed.wait_timeout_while(state, LAST_WITHIN, left);
+    }
+}
+
+impl Lines {
+    fn put(&self, line: &[u8]) {
+        let mut state = self.state.lock().unwrap();
+        if !state.closed && state.lines.len() + line.len() <= MAX_WAITING {
+            state.lines.extend_from_slice(line);
+            self.changed.notify_all();
+        }
+    }
+
+    /// All that wait, once those before are written; `None` at the end.
+    fn next(&self) -> Option<Vec<u8>> {
+        let mut state = self.state.lock().unwrap();
+        state.writing = false;
+        self.changed.notify_all();
+        let idle = |s: &mut Waiting| s.lines.is_empty() && !s.closed;
+        let mut state = self.changed.wait_while(state, idle).unwrap();
+        state.writing = !state.lines.is_empty();
+        state.writing.then(|| std::mem::take(&mut state.lines))
+    }
+}
+
 pub struct Recorder {
     launched: Instant,
     max: Level,
     first: usize,
     recent: usize,
     log: Log,
-    sink: Option<Mutex<Box<dyn Write + Send>>>,
+    sink: Option<Arc<Lines>>,
     next_span: AtomicU64,
 }
 
@@ -82,7 +151,7 @@ impl Recorder {
         max: Level,
         first: usize,
         recent: usize,
-        sink: Option<Box<dyn Write + Send>>,
+        sink: Option<&Sink>,
     ) -> Self {
         Recorder {
             launched,
@@ -90,7 +159,7 @@ impl Recorder {
             first,
             recent: recent.max(1),
             log: Log(Arc::default()),
-            sink: sink.map(Mutex::new),
+            sink: sink.map(|s| s.0.clone()),
             next_span: AtomicU64::new(1),
         }
     }
@@ -170,8 +239,7 @@ impl tracing::Subscriber for Recorder {
             && let Ok(mut line) = serde_json::to_vec(&e)
         {
             line.push(b'\n');
-            // A failing sink loses the line; the log still has the event.
-            let _ = sink.lock().unwrap().write_all(&line);
+            sink.put(&line);
         }
         let mut kept = self.log.0.lock().unwrap();
         if kept.first.len() < self.first {
@@ -194,6 +262,8 @@ impl tracing::Subscriber for Recorder {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
     use super::*;
 
     /// A sink the test can read back.
@@ -265,17 +335,13 @@ mod tests {
     #[test]
     fn each_event_is_one_json_line() {
         let out = Shared::default();
-        let rec = Recorder::new(
-            Instant::now(),
-            Level::INFO,
-            0,
-            2,
-            Some(Box::new(out.clone())),
-        );
+        let sink = Sink::new(out.clone());
+        let rec = Recorder::new(Instant::now(), Level::INFO, 0, 2, Some(&sink));
         tracing::subscriber::with_default(rec, || {
             tracing::info!(target: "test", n = 1, "a \"quoted\" one");
             tracing::error!(target: "test", "b");
         });
+        drop(sink);
         let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
         let lines: Vec<serde_json::Value> = text
             .lines()
@@ -285,5 +351,25 @@ mod tests {
         assert_eq!(lines[0]["message"], "a \"quoted\" one");
         assert_eq!(lines[0]["fields"][0], serde_json::json!(["n", "1"]));
         assert_eq!(lines[1]["level"], "ERROR");
+    }
+
+    #[test]
+    fn an_output_that_nobody_reads_holds_up_no_event() {
+        let (_nobody_reads, out) = std::io::pipe().unwrap();
+        let sink = Sink::new(out);
+        let rec = Recorder::new(Instant::now(), Level::INFO, 0, 1, Some(&sink));
+        let log = rec.log();
+        let (tell, told) = mpsc::channel();
+        thread::spawn(move || {
+            tracing::subscriber::with_default(rec, || {
+                let long = "x".repeat(1000);
+                (0..5000).for_each(|n| tracing::info!(target: "test", n, long, "one"));
+            });
+            drop(sink);
+            tell.send(()).unwrap();
+        });
+        let ended = told.recv_timeout(Duration::from_secs(10));
+        let last = log.last().unwrap().fields[0].1.clone();
+        assert!(ended.is_ok() && last == "4999", "stopped at event {last}");
     }
 }

@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use device::bars::Area;
 use device::{Device, Handle, Live, NOT_ADJUSTABLE, Notify, State, Unit, Wanted};
-use diag::events::Log;
+use diag::events::{Log, Sink};
 use diag::{Sample, Snapshot};
 use eframe::egui::text::LayoutJob;
 use eframe::egui::{
@@ -66,7 +66,7 @@ use crate::values::Values;
 const NAME: &str = "Benchside";
 
 /// Open the window and stay until it is closed.
-pub fn run(wanted: Wanted, events: Log) -> eframe::Result {
+pub fn run(wanted: Wanted, events: Log, sink: Sink) -> eframe::Result {
     let keeper = Keeper::open();
     let spot = keeper.settings().get::<Placing>(Scope::App).window;
     let (width, height) = spot.size;
@@ -95,18 +95,20 @@ pub fn run(wanted: Wanted, events: Log) -> eframe::Result {
             if spot.maximized {
                 cc.egui_ctx.send_viewport_cmd(maximized);
             }
-            Ok(Box::new(App::new(cc, keeper, wanted, events)))
+            Ok(Box::new(App::new(cc, keeper, wanted, events, sink)))
         }),
     )
 }
 
 /// Closed before the process ends: takes no more requests, then lets go of
-/// every key, gives the device back to the OS and writes the last settings.
+/// every key, gives the device back to the OS and writes the last settings and
+/// events.
 struct Session {
     /// For the requests of scripts.
     _server: Option<Server>,
     _device: Device,
     _keeper: Keeper,
+    _sink: Sink,
 }
 
 struct App {
@@ -160,7 +162,13 @@ enum Tab {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, keeper: Keeper, wanted: Wanted, events: Log) -> App {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        keeper: Keeper,
+        wanted: Wanted,
+        events: Log,
+        sink: Sink,
+    ) -> App {
         cc.egui_ctx.set_fonts(fonts::definitions());
         theme::apply(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
@@ -187,6 +195,7 @@ impl App {
             _server: server.ok(),
             _device: device,
             _keeper: keeper,
+            _sink: sink,
         })));
         let closed = session.clone();
         // Not through the window: a hidden one may not react.
