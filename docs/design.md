@@ -192,7 +192,8 @@ locked mouse shows no pointer.
 
 They are in `settings.json` in the settings folder of the user, which under
 `sudo` is the one who ran it. Several processes share the file, so each writes
-only what it changed. What a version does not know stays in it. A file that
+only what it changed, one after the other: who writes has a lock on the empty
+`settings.lock` beside it. What a version does not know stays in it. A file that
 makes no sense is renamed to `settings.broken.json`, and an event says so.
 
 ## Colours
