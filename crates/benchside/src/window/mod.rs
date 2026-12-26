@@ -13,6 +13,7 @@ mod grip;
 mod icon;
 mod kept;
 mod keys;
+mod lost;
 mod picture;
 mod place;
 mod reveal;
@@ -201,6 +202,8 @@ impl App {
             _keeper: keeper,
             _sink: sink,
         })));
+        let gpu = cc.wgpu_render_state.as_ref().expect("eframe runs on wgpu");
+        lost::watch(&gpu.device, Instant::now(), session.clone());
         let closed = session.clone();
         // Not through the window: a hidden one may not react.
         let handled = on_stop(move || {

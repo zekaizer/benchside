@@ -182,6 +182,9 @@ locked mouse shows no pointer.
   with Wayland the system chooses the place.
 - They are saved half a second after the last change and at the end. There is
   no button to save.
+- If the graphics device is lost, as after an update of its driver, the window closes,
+  lets go of the keys and opens again by itself, as at any other start. If it is lost
+  within 10 seconds after the start, Benchside ends with an error instead.
 
 They are in `settings.json` in the settings folder of the user, which under
 `sudo` is the one who ran it. Several processes share the file, so each writes
