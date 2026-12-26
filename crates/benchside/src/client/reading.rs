@@ -249,8 +249,11 @@ pub fn until(
         pictures,
     };
     loop {
-        let waited = see(wait.clone())?;
-        if waited.ended != Ended::Met {
+        let mut waited = see(wait.clone())?;
+        let is_over = waited.ended != Ended::Met;
+        // What came after the first picture was looked at only where it changed.
+        let in_parts = pictures > 1;
+        if is_over && (!in_parts || waited.last.is_none()) {
             tell(waited_for(false, pictures));
             // Without a signal by now, it is the one that was read last.
             let read = match wait.condition {
@@ -264,7 +267,16 @@ pub fn until(
                 png: waited.last.map(|last| last.png).or(read),
             });
         }
+        is_last |= is_over;
         let last = waited.last.ok_or("the owner gave no picture")?;
+        if is_last {
+            // The finder can miss in a part of a picture what it finds in all of it.
+            waited.changed = vec![Region {
+                x: 0,
+                y: 0,
+                ..last.picture
+            }];
+        }
         // The first time everything is new, whatever it says.
         let picture = pages.look(eyes, &last.png, &waited.changed)?;
         tell(pages.told(pictures == 0));
@@ -579,6 +591,13 @@ mod tests {
         let png = screen(&[(20, 40, 16)]);
         let seen = wait(vec![gives(&png, Ended::Met), none()]);
         assert_eq!((seen.png, seen.nearest), (Some(png), Some("0k".into())));
+        let more = screen(&[(20, 40, 16), (20, 80, 10)]);
+        let seen = wait(vec![
+            gives(&screen(&[]), Ended::Met),
+            gives(&more, Ended::Met),
+            none(),
+        ]);
+        assert_eq!((seen.png, seen.nearest), (Some(more), Some("0k".into())));
     }
 
     #[test]
@@ -644,6 +663,61 @@ mod tests {
             assert!(seen.png.as_ref() == Some(&without));
         }
         let seen = wait("0k", true, same());
+        assert_eq!((seen.found.len(), seen.before.len()), (0, 1));
+    }
+
+    /// Finds [`Reads`]' `login:` at 20, 180, but only in all of a picture of [`covered`].
+    struct FindsInAll;
+
+    impl Eyes for FindsInAll {
+        fn find(&self, picture: &RgbImage) -> Result<Vec<ocr::Area>, Error> {
+            let all = picture.dimensions() == (320, 240);
+            let line = ocr::Area {
+                x: 18,
+                y: 179,
+                width: 34,
+                height: LOGIN + 2,
+            };
+            let is_there = all && picture.get_pixel(25, 185)[0] > 200;
+            Ok(is_there.then_some(line).into_iter().collect())
+        }
+
+        fn read(&self, lines: &[RgbImage]) -> Result<Vec<Read>, Error> {
+            Reads.read(lines)
+        }
+    }
+
+    #[test]
+    fn a_text_that_was_missed_where_the_picture_changed_is_found_at_the_end() {
+        let window = Some([60, 20, 240, 140]);
+        let login = (20, 180, LOGIN);
+        let with = covered(&[login], window);
+        // The first picture, what changed in the second, and that nothing came after it.
+        let wait = |text: &str, new, before: &[u8]| {
+            let second = Waited {
+                changed: vec![region("12,172,46,26")],
+                ..gives(&with, Ended::Met)
+            };
+            let over = Waited {
+                changed: vec![],
+                ..gives(&with, Ended::Over { moved: vec![] })
+            };
+            let mut given = vec![over, second, gives(before, Ended::Met)];
+            let see = |_| Ok(given.pop().unwrap());
+            let first = first(&[], 10_000);
+            until(&FindsInAll, &wanted(text), new, first, see, |_| ()).unwrap()
+        };
+        let without = covered(&[], window);
+        for new in [false, true] {
+            let seen = wait("login:", new, &without);
+            assert_eq!(seen.found.len(), 1, "new: {new}");
+            assert!(seen.png.as_ref() == Some(&with));
+        }
+        let seen = wait("login?", false, &without);
+        assert_eq!((seen.found, seen.nearest), (vec![], Some("login:".into())));
+        // One that was there before, with something else beside it.
+        let before = covered(&[login, (56, 180, 4)], window);
+        let seen = wait("login:", true, &before);
         assert_eq!((seen.found.len(), seen.before.len()), (0, 1));
     }
 
