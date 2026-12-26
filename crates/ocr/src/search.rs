@@ -190,6 +190,11 @@ impl Wanted {
             let read = of(&|_| true).max(UNLIKELY.ln());
             let gap = of(&|letter| letter.is_none()) - read;
             let space = of(&|letter| letter.is_none_or(char::is_whitespace)) - read;
+            // What was read with a space in it is not one number.
+            let in_number = match of(&|letter| letter.is_some_and(char::is_whitespace)) < read {
+                true => gap,
+                false => f32::NEG_INFINITY,
+            };
             // From the last to the first, as each needs what the one before it was.
             for (i, &wanted) in self.signs.iter().enumerate().rev() {
                 let begun = match i.checked_sub(1) {
@@ -205,7 +210,8 @@ impl Wanted {
                 let gone_on = better(behind[i], within[i]);
                 let gap = match self.signs.get(i + 1) {
                     Some(next) if next.apart => space,
-                    Some(next) if !in_words && !wanted.in_number_with(next) => space,
+                    Some(next) if wanted.in_number_with(next) => in_number,
+                    Some(_) if !in_words => space,
                     _ => gap,
                 };
                 behind[i] = (gone_on.0 + gap, gone_on.1);
@@ -518,6 +524,15 @@ mod tests {
         ];
         assert_eq!(found("200", &[unsure(&steps)]), []);
         assert_eq!(found("20 0", &[unsure(&steps)]).len(), 1);
+        // Nor where a space was read, but not for sure.
+        let day = [
+            &[('1', 1.0)][..],
+            &[('7', 1.0)],
+            &[(' ', 0.7), ('_', 0.3)],
+            &[('2', 1.0)],
+        ];
+        assert_eq!(found("172", &[unsure(&day)]), []);
+        assert_eq!(found("17 2", &[unsure(&day)]).len(), 1);
     }
 
     #[test]
