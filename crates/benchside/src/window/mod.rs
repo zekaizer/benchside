@@ -179,6 +179,7 @@ impl App {
     ) -> App {
         cc.egui_ctx.set_fonts(fonts::definitions());
         theme::apply(&cc.egui_ctx);
+        controls::disable_shortcuts(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         let repaint = repaints(ctx);
         let settings = keeper.settings();

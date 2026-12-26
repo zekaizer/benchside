@@ -501,6 +501,15 @@ fn lock(ctx: &Context, on: bool) {
     ctx.send_viewport_cmd(ViewportCommand::CursorVisible(!on));
 }
 
+/// Without this egui closes the window on Ctrl+Q and zooms it on Ctrl+Minus. Who
+/// presses them means the target, also while a menu is open.
+pub fn disable_shortcuts(ctx: &Context) {
+    ctx.options_mut(|o| {
+        o.quit_shortcuts.clear();
+        o.zoom_with_keyboard = false;
+    });
+}
+
 /// The clipboard event a text field expects for a shortcut. The window gets
 /// the plain keys instead, for the target's sake.
 fn clipboard(ctx: &Context, event: &Event) -> Option<Event> {
@@ -954,6 +963,32 @@ mod tests {
         menu.frame(root, vec![click(INSIDE, true)]);
         assert_eq!(menu.w.0.buttons, [Button::Left]);
         assert_eq!(menu.frame(root, vec![key(Key::A, true)]), 0);
+    }
+
+    #[test]
+    fn a_shortcut_that_the_target_did_not_get_leaves_the_window_as_it_is() {
+        let ctx = Context::default();
+        disable_shortcuts(&ctx);
+        for shortcut in [Key::Q, Key::Minus, Key::Plus] {
+            let raw = RawInput {
+                events: vec![Event::Key {
+                    key: shortcut,
+                    physical_key: Some(shortcut),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |_| {});
+            output.textures_delta.clear();
+            let sent = &output.viewport_output[&ViewportId::ROOT].commands;
+            assert!(!sent.contains(&ViewportCommand::Close), "{shortcut:?}");
+            // The zoom changes with the next frame.
+            let mut output = ctx.run_ui(RawInput::default(), |_| {});
+            output.textures_delta.clear();
+            assert_eq!(ctx.zoom_factor(), 1.0, "{shortcut:?}");
+        }
     }
 
     #[test]
