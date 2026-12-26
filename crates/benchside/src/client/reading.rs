@@ -249,7 +249,7 @@ pub fn until(
         pictures,
     };
     loop {
-        let mut waited = see(wait.clone())?;
+        let waited = see(wait.clone())?;
         let is_over = waited.ended != Ended::Met;
         // What came after the first picture was looked at only where it changed.
         let in_parts = pictures > 1;
@@ -269,23 +269,22 @@ pub fn until(
         }
         is_last |= is_over;
         let last = waited.last.ok_or("the owner gave no picture")?;
-        if is_last {
-            // The finder can miss in a part of a picture what it finds in all of it.
-            waited.changed = vec![Region {
-                x: 0,
-                y: 0,
-                ..last.picture
-            }];
-        }
+        // The finder can miss in a part of a picture what it finds in all of it.
+        let whole = [Region {
+            x: 0,
+            y: 0,
+            ..last.picture
+        }];
+        let looked_at = if is_last { &whole } else { &waited.changed[..] };
         // The first time everything is new, whatever it says.
-        let picture = pages.look(eyes, &last.png, &waited.changed)?;
+        let picture = pages.look(eyes, &last.png, looked_at)?;
         tell(pages.told(pictures == 0));
         pictures += 1;
         pieces = pages.pieces().flatten().collect();
         let mut found = pages.find(wanted);
         if new {
             found = match &mut old {
-                Some(old) => old.look(picture, pieces.clone(), found),
+                Some(old) => old.look(picture, pieces.clone(), found, &waited.changed),
                 None => {
                     old = Some(Old::new(picture, pieces.clone(), found));
                     vec![]
@@ -718,6 +717,52 @@ mod tests {
         // One that was there before, with something else beside it.
         let before = covered(&[login, (56, 180, 4)], window);
         let seen = wait("login:", true, &before);
+        assert_eq!((seen.found.len(), seen.before.len()), (0, 1));
+    }
+
+    /// Finds [`Reads`]' `login:` at 20, 180 in a picture of [`covered`], but only with a
+    /// block at 250, 200: what the finder gives changes a bit with all of the picture.
+    struct MissesAtFirst;
+
+    impl Eyes for MissesAtFirst {
+        fn find(&self, picture: &RgbImage) -> Result<Vec<ocr::Area>, Error> {
+            let all = picture.dimensions() == (320, 240);
+            let line = ocr::Area {
+                x: 18,
+                y: 179,
+                width: 34,
+                height: LOGIN + 2,
+            };
+            let is_seen = all && picture.get_pixel(255, 205)[0] > 200;
+            Ok(is_seen.then_some(line).into_iter().collect())
+        }
+
+        fn read(&self, lines: &[RgbImage]) -> Result<Vec<Read>, Error> {
+            Reads.read(lines)
+        }
+    }
+
+    #[test]
+    fn a_text_that_was_missed_at_first_is_not_new_where_nothing_changed() {
+        let window = Some([60, 20, 240, 140]);
+        let login = (20, 180, LOGIN);
+        let with = covered(&[login, (250, 200, 16)], window);
+        let wait = |new| {
+            let second = Waited {
+                changed: vec![region("242,192,46,32")],
+                ..gives(&with, Ended::Met)
+            };
+            let over = Waited {
+                changed: vec![],
+                ..gives(&with, Ended::Over { moved: vec![] })
+            };
+            let mut given = vec![over, second, gives(&covered(&[login], window), Ended::Met)];
+            let see = |_| Ok(given.pop().unwrap());
+            let first = first(&[], 10_000);
+            until(&MissesAtFirst, &wanted("login:"), new, first, see, |_| ()).unwrap()
+        };
+        assert_eq!(wait(false).found.len(), 1);
+        let seen = wait(true);
         assert_eq!((seen.found.len(), seen.before.len()), (0, 1));
     }
 
