@@ -1,16 +1,39 @@
 # Scripts
 
-The Benchside that has the device also takes commands from scripts of the same
-user, and so from any program of that user. It is the window, or `benchside serve`
+The Benchside that has the device also takes commands from scripts of the user who
+started it, and so from any program of that user. Under `sudo` that is the one who ran
+`sudo`. Commands of other users do not find it. It is the window, or `benchside serve`
 where no window is wanted:
 
 ```sh
-sudo ./benchside serve &                       # macOS; elsewhere without sudo
-./benchside key ctrl+alt+del --wait 300ms --timeout 10s
+sudo ./benchside serve
+```
+
+The `sudo` is for macOS. Leave it running, and use another terminal for the commands.
+These open the Start menu of Windows and click a pixel of the screenshot:
+
+```sh
+./benchside key win --wait 300ms
 ./benchside screenshot now.png
-./benchside mouse click 832 540 --wait 300ms   # a pixel of the screenshot
+./benchside mouse click 832 540 --wait 300ms
 ./benchside type 'hello'
 ```
+
+A script for `sh` that starts `serve` itself has to wait until the device is in use. From
+then on `mode` ends with 0. `sudo -v` asks for the password first:
+
+```sh
+sudo -v
+sudo ./benchside serve &
+for i in $(seq 30); do ./benchside mode >/dev/null 2>&1 && break; sleep 1; done
+```
+
+If the device is still not in use after 30 tries, the next command fails and tells why.
+
+Ctrl+C ends `serve`. On macOS and Linux so does `kill` with the number of the process,
+which `./benchside devices` prints; what was started with `sudo` needs `sudo kill`. Both
+let go of every key and button first; `kill -9` does not, nor does ending the process in
+another way on Windows.
 
 | Command | Does |
 |---|---|
@@ -22,15 +45,21 @@ sudo ./benchside serve &                       # macOS; elsewhere without sudo
 | `connect`, `disconnect` | Takes the keyboard chip, or leaves it to other programs |
 | `window-input on\|off` | Lets the person at the window control the target, or not |
 | `mode`, `mode 1920x1080@30` | Lists the capture modes, or changes to one |
-| `picture`, `picture --sharpness off` | Shows how the device changes the picture, or sets it |
+| `picture`, `picture --brightness 10` | Shows how the device changes the picture, or sets it |
 | `wait match\|differ FILE`, `wait change`, `wait stable TIME` | Waits for the screen |
 | `text`, `wait text TEXT` | Prints the text on the screen, or waits for one |
 | `ocr install`, `ocr remove` | Installs or deletes the models for that |
 | `state` | Prints the diagnostic values |
+| `--version` | Prints the version and the build |
 
 A command ends with 0 once the keyboard chip took the input or the screen is as
 asked, with 1 when the time of a `wait` or `--wait` is over, and with 2 on an error.
 `benchside help` has all options.
+
+If the target does not see the keyboard and mouse, as with its USB cable unplugged,
+`key`, `type` and `mouse` still send the input, because one that sleeps can wake from
+it. They end with the same codes, and the standard error tells so. The input that wakes a
+target may be lost.
 
 ## See what an input did
 
@@ -38,7 +67,7 @@ The picture shows what an input did about 0.1 s after the command has ended, and
 `screenshot` waits for that. Slower programs need more: `--wait 300ms` behind `key`, `type`
 or `mouse` ends the command once the picture has changed and then stayed the same for
 300 ms. That is longer than the delay and shorter than the blinking of a cursor. It
-ends with 1 if the target has the input and nothing changed within 3 s, or the picture
+ends with 1 if the input was sent and nothing changed within 3 s, or the picture
 did not come to rest within `--timeout`; the standard error then tells which, and where
 the picture still moves. The options of `wait` below go with it too.
 
@@ -59,8 +88,8 @@ does not go off, that is an error, and nothing is typed.
 Text with a character that a US keyboard does not have is an error, and none of it is
 typed. What `key --hold` or `mouse press` holds stays down after the command, until
 `release` or until Benchside ends. A command that fails leaves nothing down that it
-pressed. If Benchside is killed, a key may stay down until it runs again, and a button
-until the next `mouse move`.
+pressed. If Benchside crashes or is ended with `kill -9`, a key may stay down until it
+runs again, and a button until the next `mouse move`.
 
 `benchside state` tells which lock keys are on at the target, as `input.caps_lock`,
 `input.num_lock` and `input.scroll_lock`; they count only while `input.target_connected`
@@ -80,10 +109,10 @@ that sleeps ends once it shows something.
 `--region` limits a `wait`, and a `screenshot`, to a part of the picture. A clock or a
 blinking cursor is a change too: `wait differ` would end at once and
 `wait stable` never. Name the parts to look at or the ones to leave out, as often
-as needed:
+as needed. The first of these leaves out a clock:
 
 ```sh
-./benchside wait differ before.png --ignore 1480,0,184,36      # all but the clock
+./benchside wait differ before.png --ignore 1480,0,184,36
 ./benchside wait stable 2s --region 0,0,800,600:2 --region 900,200,400,300
 ```
 
@@ -97,7 +126,8 @@ as the noise of a source never count.
 
 A whole picture is large for a program that pays for what it looks at, such as an
 agent. `screenshot --shrink 2` makes it two times smaller in both directions; for
-`mouse`, multiply a place in it by 2.
+`mouse`, multiply a place in it by 2. `wait match` and `wait differ` cannot compare with
+such a picture: take one without `--shrink` for them.
 
 `--save after.png` keeps the picture that ended the `wait`, or the last one when the
 time is over. A `screenshot` behind it could already show something else. It is all of
@@ -107,19 +137,22 @@ the picture unless `--save-region X,Y,WIDTH,HEIGHT` or, where something changed,
 ## Text on the screen
 
 Benchside can read Latin letters and Korean from the picture. The models for it are not
-part of the program. Install them once, as yourself and without `sudo`:
+part of the program. Install them once, as yourself and without `sudo`: 50 MB from
+Hugging Face, or with `--from` from a folder:
 
 ```sh
-./benchside ocr install                        # 50 MB, from Hugging Face
-./benchside ocr install --from models          # or from a folder, without a network
+./benchside ocr install
+./benchside ocr install --from models
 ```
 
 It prints the folder in which they are. For a computer without a network, copy that
 folder from another one, or download the files that `benchside ocr install --help` lists;
 their names do not matter. `ocr remove` deletes them.
 
+`text` prints a line for each line of text:
+
 ```sh
-./benchside text --region 0,0,960,540          # a line of text per line
+./benchside text --region 0,0,960,540
 ./benchside wait text "login:" --timeout 2m
 204,388,71,20
 ```
@@ -127,6 +160,10 @@ their names do not matter. `ocr remove` deletes them.
 `wait text` ends once the text is in one line of the screen, and prints where; the line
 around it, as it was read, goes to the standard error. If the time is over, so does the
 line most like it. Its options are those of the other waits, and `--new`.
+
+A part of a word or a number is enough: `ok` is found in `Looking`, and `7` in `17`. So
+wait for more of the line, such as `status: ok`. A single letter or digit is often found
+where it is not, because another one or an icon can look like it.
 
 A text that was there before counts too, such as the command that was typed. With `--new`
 it does not, also if it scrolls. Nor does what comes in the first half second of the
@@ -150,8 +187,10 @@ has the place of every piece of text, and how sure it is.
 
 What is read is a guess: 0 and O, or 1, l and I, are easily mixed up, and spaces get lost.
 `wait text` takes them as the same, leaves out spaces and upper or lower case, and takes
-what is nearly as likely as what was read, so one other letter may be in it. It is
-stricter within words: `ok` is not in `to keep`, nor `100` in `Looking`. It also
+what is nearly as likely as what was read, so one other letter may be in it. But the end
+of one word and the beginning of the next are not one word: `ok` is not found in
+`to keep`. Nor are letters within a word taken for a number, unless they could well be
+one: `100` is not found in `Looking`. It also
 finds a backslash on Korean Windows, which draws a ₩ that `text` prints as W or #.
 Do not rely on a number that `text` prints without looking at the picture.
 
@@ -163,6 +202,8 @@ a wait reads again only the lines that changed.
 The device scales the target's screen to the size of the capture mode, also if
 that changes its proportions.
 
-The device sharpens the picture unless it is told not to:
-`benchside picture --sharpness off --colour-processing off` gives what the
-target sends as nearly as the device can.
+The device can also change the picture itself, such as sharpen it. Benchside starts
+with the picture nearest to what the target sends. What `benchside picture` sets is kept
+for this device, by its serial number: the next `serve` and the window have it too, and
+a PNG from before may no longer match. `benchside picture --reset` undoes all of it,
+also what was set in the window.

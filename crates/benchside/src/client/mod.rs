@@ -13,17 +13,22 @@ use std::time::{Duration, Instant};
 use ipc::local::Stream;
 use ipc::{
     About, Acted, Client, Condition, Ended, Keep, Mode, Modes, Picture, Reading, Region, Sharpness,
-    Step, Wait, Waited, WantedMode, Watched,
+    Step, Wait, Waited, WantedDevice, WantedMode, Watched,
 };
 use ocr::{Script, Wanted};
 use serde_json::json;
 
 use crate::args::{Button, Command, Look, Mouse, Parts, Switch, Then, WaitFor};
+use crate::owner::UNSEEN;
 
 pub use keys::{Chord, names as key_names};
 
 /// The longest wait for the first sign of what an input does.
 const REACTS: Duration = Duration::from_secs(3);
+
+/// Those of other users are not seen.
+const NONE_RUNNING: &str =
+    "no Benchside of this user is running: open it, or start `benchside serve`";
 
 /// How a command ended.
 #[derive(Debug, PartialEq, Eq)]
@@ -160,8 +165,10 @@ pub fn run(command: Command, wanted: Option<&str>) -> Result<Done, String> {
             owner.window_input(state == Switch::On).map_err(failed)?;
         }
         Command::Wait { until, parts, look } => {
+            let unmet = unmet(&until);
             let waited = owner.wait(wait(until, parts, &look)?).map_err(failed)?;
-            return ended(&waited, look.save.as_deref(), false);
+            let why = why_not(&waited, unmet.as_deref());
+            return ended(&waited, look.save.as_deref(), why);
         }
         Command::State { json } => {
             let state = owner.state().map_err(failed)?;
@@ -238,7 +245,7 @@ fn settings(picture: &Picture) -> String {
 }
 
 /// The running owners of this version, and what is wrong with the others. Only
-/// as far as the one of the `wanted` device, if that answers.
+/// as far as the one that has the `wanted` device, if that answers.
 fn owners(wanted: Option<&str>) -> Result<(Vec<Client<Stream>>, Vec<ipc::Error>), String> {
     let answers = ipc::local::owners().map_err(|e| format!("cannot look for Benchside: {e}"))?;
     let (mut clients, mut errors) = (Vec::new(), Vec::new());
@@ -266,22 +273,50 @@ fn find(wanted: Option<&str>) -> Result<Client<Stream>, String> {
 }
 
 /// Which of the `running` owners to use. Never one of several by itself, also
-/// if the `others` cannot be used.
+/// if the `others` cannot be used. One that wants the device that another has
+/// does not count: they are for the same target.
 fn choose(
     running: &[&About],
     others: &[ipc::Error],
     wanted: Option<&str>,
 ) -> Result<usize, String> {
-    let fits = |a: &About| wanted.is_none() || serial(a) == wanted;
-    let found: Vec<usize> = (0..running.len()).filter(|&i| fits(running[i])).collect();
+    // At the same place too, as two can have one serial number.
+    let has = |owner: &About, wanted: &WantedDevice| match &owner.device {
+        Some(d) => d.serial == wanted.serial && Some(&d.place) == wanted.place.as_ref(),
+        None => false,
+    };
+    let taken = |a: &About| match &a.wanted {
+        Some(wanted) => running.iter().any(|o| has(o, wanted)),
+        None => false,
+    };
+    let those = |fit: &dyn Fn(&About) -> bool| -> Vec<usize> {
+        (0..running.len()).filter(|&i| fit(running[i])).collect()
+    };
+    let found = match wanted {
+        None => those(&|a| !taken(a)),
+        Some(_) => {
+            let having = those(&|a| serial(a) == wanted);
+            // One of the `others` may have it.
+            match having.is_empty() && others.is_empty() {
+                true => those(&|a| wants(a) == wanted),
+                false => having,
+            }
+        }
+    };
     match (&found[..], others, wanted) {
         ([one], [], _) | ([one], _, Some(_)) => Ok(*one),
         ([], [first, ..], _) => Err(first.to_string()),
         ([], [], Some(serial)) => Err(format!("no running Benchside uses {serial}")),
-        ([], [], None) => {
-            Err("Benchside is not running: open it, or start `benchside serve`".into())
+        ([], [], None) => Err(NONE_RUNNING.into()),
+        (several, _, Some(serial)) => {
+            let processes = several.iter().map(|&i| running[i].pid);
+            let processes: Vec<String> = processes.map(|p| format!("process {p}")).collect();
+            let processes = processes.join(", ");
+            Err(format!(
+                "several are running for {serial}: {processes}. Close all but one."
+            ))
         }
-        (several, others, _) => {
+        (several, others, None) => {
             let names = several.iter().map(|&i| name(running[i]));
             let names: Vec<String> = names.chain(others.iter().map(of_no_use)).collect();
             let names = names.join(", ");
@@ -295,7 +330,9 @@ fn choose(
 /// In a list of owners.
 fn of_no_use(owner: &ipc::Error) -> String {
     match owner {
-        ipc::Error::Version(version) => format!("one of version {version}"),
+        ipc::Error::Version { process, version } => {
+            format!("process {process} (version {version})")
+        }
         ipc::Error::Silent { process } => format!("process {process} (does not answer)"),
         ipc::Error::Failed(_) | ipc::Error::Connection(_) => format!("one that failed ({owner})"),
     }
@@ -303,6 +340,10 @@ fn of_no_use(owner: &ipc::Error) -> String {
 
 fn serial(owner: &About) -> Option<&str> {
     owner.device.as_ref()?.serial.as_deref()
+}
+
+fn wants(owner: &About) -> Option<&str> {
+    owner.wanted.as_ref()?.serial.as_deref()
 }
 
 /// Its device in words.
@@ -316,12 +357,20 @@ fn name(owner: &About) -> String {
     }
 }
 
+/// Lines about what the list of the `running` owners does not have.
+fn missing(running: &[&About], others: &[ipc::Error]) -> Vec<String> {
+    if running.is_empty() && others.is_empty() {
+        return vec![NONE_RUNNING.into()];
+    }
+    others.iter().map(|e| format!("benchside: {e}")).collect()
+}
+
 fn devices(json: bool) -> Result<(), String> {
     let (clients, errors) = owners(None)?;
-    for e in errors {
-        eprintln!("benchside: {e}");
-    }
     let abouts: Vec<&About> = clients.iter().map(Client::about).collect();
+    for line in missing(&abouts, &errors) {
+        eprintln!("{line}");
+    }
     if json {
         return print_line(&json!(abouts).to_string());
     }
@@ -413,31 +462,57 @@ fn kept(look: &Look, crop: bool) -> Result<Keep, String> {
 }
 
 fn acted_on(acted: &Acted, then: &Then) -> Result<Done, String> {
-    match &acted.waited {
-        None => Ok(Done::Yes),
-        Some(waited) => ended(waited, then.look.save.as_deref(), true),
+    let told = told(acted);
+    if let Some(waited) = &acted.waited {
+        return ended(waited, then.look.save.as_deref(), told);
+    }
+    if let Some(told) = told {
+        eprintln!("{told}");
+    }
+    Ok(Done::Yes)
+}
+
+/// For the person or program that sent an input; nothing if there is nothing to add.
+fn told(acted: &Acted) -> Option<String> {
+    let why = acted.waited.as_ref().and_then(|w| why_not(w, None));
+    match (why, acted.unseen) {
+        (None, false) => None,
+        (None, true) => Some(UNSEEN.into()),
+        (Some(why), true) => Some(format!("{why}; {UNSEEN}")),
+        (Some(why), false) => Some(format!("{why}; the target has the input")),
     }
 }
 
+/// What the picture is like if the time of this wait is over.
+fn unmet(until: &WaitFor) -> Option<String> {
+    let (how, png) = match until {
+        WaitFor::Match { png, .. } => ("does not look like", png),
+        WaitFor::Differ { png, .. } => ("still looks like", png),
+        _ => return None,
+    };
+    let png = match png.as_os_str() == "-" {
+        true => "the PNG".into(),
+        false => png.display().to_string(),
+    };
+    Some(format!("the picture {how} {png}"))
+}
+
 /// For the person or program that asked; nothing if there is nothing to add.
-/// `input`: one was sent before.
-fn why_not(ended: &Ended, input: bool) -> Option<String> {
-    let why = match ended {
+/// `unmet`: from [`unmet`].
+fn why_not(waited: &Waited, unmet: Option<&str>) -> Option<String> {
+    Some(match &waited.ended {
         Ended::Met => return None,
         Ended::Unchanged => "nothing changed".to_owned(),
-        Ended::Over { moved } if moved.is_empty() => match input {
-            true => "the time is over".to_owned(),
-            false => return None,
+        Ended::Over { moved } if moved.is_empty() => match unmet {
+            Some(unmet) if waited.changed.is_empty() => format!("the time is over: {unmet}"),
+            // It does differ from the PNG, but not for long enough.
+            _ => "the time is over".to_owned(),
         },
         Ended::Over { moved } => format!(
             "the picture does not come to rest: it still changes at {}. \
              --ignore leaves out what always moves, --region names what to look at",
             moved.iter().map(numbers).collect::<Vec<_>>().join(" ")
         ),
-    };
-    Some(match input {
-        true => format!("{why}; the target has the input"),
-        false => why,
     })
 }
 
@@ -585,13 +660,13 @@ fn read_until(
     Ok(Done::Yes)
 }
 
-/// `file`: for the last picture. `input`: one was sent before.
-fn ended(waited: &Waited, file: Option<&Path>, input: bool) -> Result<Done, String> {
+/// `file`: for the last picture. `told`: for the person or program that asked.
+fn ended(waited: &Waited, file: Option<&Path>, told: Option<String>) -> Result<Done, String> {
     for part in &waited.changed {
         tell_beside(file.unwrap_or(Path::new("")), &numbers(part))?;
     }
-    if let Some(why) = why_not(&waited.ended, input) {
-        eprintln!("{why}");
+    if let Some(told) = told {
+        eprintln!("{told}");
     }
     match (file, &waited.last) {
         (Some(file), Some(last)) => save(file, &last.png)?,
@@ -735,7 +810,19 @@ mod tests {
                 serial: Some(s.into()),
                 place: "01-2".into(),
             }),
+            wanted: None,
             state: String::new(),
+        }
+    }
+
+    /// Has no device in use, and wants the one at the place of [`about`].
+    fn wanting(serial: &str) -> About {
+        About {
+            wanted: Some(WantedDevice {
+                serial: Some(serial.into()),
+                place: Some("01-2".into()),
+            }),
+            ..about(None)
         }
     }
 
@@ -748,7 +835,62 @@ mod tests {
         let several = choose(&[&a, &b], &[], None).unwrap_err();
         assert!(several.contains("--device"));
         assert!(choose(&[&a], &[], Some("3")).is_err());
-        assert!(choose(&[], &[], None).is_err());
+        assert_eq!(
+            choose(&[], &[], None).unwrap_err(),
+            "no Benchside of this user is running: open it, or start `benchside serve`"
+        );
+    }
+
+    #[test]
+    fn an_owner_that_only_wants_the_device_of_another_does_not_count() {
+        let (a, b, unknown) = (about(Some("1")), about(Some("2")), about(None));
+        let (wants_a, wants_b) = (wanting("1"), wanting("2"));
+        let (mut twin, mut moved) = (wanting("1"), wanting("1"));
+        twin.wanted.as_mut().unwrap().place = Some("01-3".into());
+        moved.wanted.as_mut().unwrap().place = None;
+        let hangs = [ipc::Error::Silent { process: 77 }];
+        assert_eq!(choose(&[&wants_a, &a], &[], None), Ok(1));
+        assert_eq!(choose(&[&wants_a, &a, &wants_a], &[], None), Ok(1));
+        // Each of these may be for another target.
+        for (running, others) in [
+            (&[&a, &wants_b][..], &[][..]),
+            (&[&a, &twin], &[]),
+            (&[&a, &moved], &[]),
+            (&[&a, &unknown], &[]),
+            (&[&wants_a, &wants_b], &[]),
+            (&[&a, &b, &wants_a], &[]),
+            (&[&a, &wants_a], &hangs),
+        ] {
+            let several = choose(running, others, None).unwrap_err();
+            assert!(several.contains("--device"), "{several}");
+        }
+    }
+
+    #[test]
+    fn a_named_device_is_found_at_the_owner_that_has_or_wants_it() {
+        let (a, unknown) = (about(Some("1")), about(None));
+        let (wants_a, wants_b) = (wanting("1"), wanting("2"));
+        let hangs = [ipc::Error::Silent { process: 77 }];
+        assert_eq!(choose(&[&wants_a, &a], &[], Some("1")), Ok(1));
+        assert_eq!(choose(&[&wants_a, &a], &hangs, Some("1")), Ok(1));
+        // It has just moved, and only one of them knows.
+        let mut late = wanting("1");
+        late.wanted.as_mut().unwrap().place = Some("01-3".into());
+        assert_eq!(choose(&[&late, &a], &[], Some("1")), Ok(1));
+        assert_eq!(choose(&[&a, &wants_b, &unknown], &[], Some("2")), Ok(1));
+        assert_eq!(
+            choose(&[&unknown, &wants_b], &[], Some("1")).unwrap_err(),
+            "no running Benchside uses 1"
+        );
+        // That one may have it.
+        let why = choose(&[&wants_a], &hangs, Some("1")).unwrap_err();
+        assert_eq!(why, "the Benchside with process 77 does not answer");
+        let mut second = wanting("1");
+        second.pid = 2;
+        assert_eq!(
+            choose(&[&wants_a, &second], &[], Some("1")).unwrap_err(),
+            "several are running for 1: process 1, process 2. Close all but one."
+        );
     }
 
     #[test]
@@ -756,19 +898,35 @@ mod tests {
         let a = about(Some("1"));
         let others = [
             ipc::Error::Silent { process: 77 },
-            ipc::Error::Version("0.0.9".into()),
+            ipc::Error::Version {
+                process: 78,
+                version: "0.0.9".into(),
+            },
         ];
         assert_eq!(choose(&[&a], &others, Some("1")), Ok(0));
         assert_eq!(
             choose(&[&a], &others, None).unwrap_err(),
-            "several are running: 1 (USB 01-2), process 77 (does not answer), one of version \
-             0.0.9. Name one with --device."
+            "several are running: 1 (USB 01-2), process 77 (does not answer), process 78 \
+             (version 0.0.9). Name one with --device."
         );
         // Why the only one is of no use.
         for wanted in [None, Some("1")] {
             let why = choose(&[], &others[..1], wanted).unwrap_err();
             assert_eq!(why, "the Benchside with process 77 does not answer");
         }
+    }
+
+    #[test]
+    fn a_list_without_devices_says_why() {
+        let hangs = [ipc::Error::Silent { process: 77 }];
+        let why = "benchside: the Benchside with process 77 does not answer";
+        assert_eq!(missing(&[], &hangs), [why]);
+        assert_eq!(missing(&[&about(None)], &hangs), [why]);
+        assert_eq!(missing(&[&about(None)], &[]), [""; 0]);
+        assert_eq!(
+            missing(&[], &[]),
+            ["no Benchside of this user is running: open it, or start `benchside serve`"]
+        );
     }
 
     #[test]
@@ -840,7 +998,7 @@ mod tests {
                     changed: vec![],
                 },
                 Some(&file),
-                false,
+                None,
             );
             let written = fs::read(&file);
             let _ = fs::remove_file(&file);
@@ -851,35 +1009,96 @@ mod tests {
             ended: over,
             last: None,
         };
-        assert_eq!(ended(&nothing, Some(&file), false), Ok(Done::TimedOut));
+        assert_eq!(ended(&nothing, Some(&file), None), Ok(Done::TimedOut));
         assert!(!file.exists());
+    }
+
+    fn over(moved: &[Region], changed: &[Region]) -> Waited {
+        Waited {
+            ended: Ended::Over {
+                moved: moved.to_vec(),
+            },
+            last: None,
+            changed: changed.to_vec(),
+        }
     }
 
     #[test]
     fn a_wait_that_was_not_met_says_why() {
         let part = region("1,2,3,4").unwrap();
-        let over = |moved| Ended::Over { moved };
-        assert_eq!(why_not(&Ended::Met, true), None);
-        assert_eq!(why_not(&over(vec![]), false), None, "nothing to add");
-        for (ended, input, words) in [
-            (
-                Ended::Unchanged,
-                true,
-                &["nothing changed", "has the input"][..],
-            ),
-            (Ended::Unchanged, false, &["nothing changed"]),
-            (
-                over(vec![part, part]),
-                true,
-                &["1,2,3,4 1,2,3,4", "--ignore", "has the input"],
-            ),
-            (over(vec![part]), false, &["1,2,3,4", "--ignore"]),
-            (over(vec![]), true, &["has the input"]),
+        let unchanged = Waited {
+            ended: Ended::Unchanged,
+            ..over(&[], &[])
+        };
+        let moving = over(&[part, part], &[part]);
+        let moves = "the picture does not come to rest: it still changes at 1,2,3,4 1,2,3,4. \
+                     --ignore leaves out what always moves, --region names what to look at";
+        for (waited, why) in [
+            (unchanged, "nothing changed"),
+            (moving, moves),
+            (over(&[], &[]), "the time is over"),
         ] {
-            let why = why_not(&ended, input).unwrap();
-            assert!(words.iter().all(|w| why.contains(w)), "{why}");
-            assert_eq!(why.contains("has the input"), input, "{why}");
+            assert_eq!(why_not(&waited, None).as_deref(), Some(why));
+            let expected = format!("{why}; the target has the input");
+            assert_eq!(told(&acted(Some(&waited), false)), Some(expected));
+            let expected = format!("{why}; {NOT_SEEN}");
+            assert_eq!(told(&acted(Some(&waited), true)), Some(expected));
         }
+    }
+
+    const NOT_SEEN: &str = "the target did not see the keyboard and mouse: check its USB cable, \
+                            unless it was off, asleep or restarting";
+
+    fn acted(waited: Option<&Waited>, unseen: bool) -> Acted {
+        Acted {
+            picture: None,
+            waited: waited.cloned(),
+            unseen,
+        }
+    }
+
+    #[test]
+    fn an_input_that_the_target_does_not_see_is_told_also_when_all_went_well() {
+        let met = Waited {
+            ended: Ended::Met,
+            ..over(&[], &[])
+        };
+        assert_eq!(why_not(&met, None), None);
+        for waited in [None, Some(&met)] {
+            assert_eq!(told(&acted(waited, false)), None);
+            assert_eq!(told(&acted(waited, true)).as_deref(), Some(NOT_SEEN));
+        }
+    }
+
+    #[test]
+    fn a_wait_with_a_png_says_what_the_picture_is_like_at_the_end() {
+        let part = region("1,2,3,4").unwrap();
+        let why = |line: &str, waited: &Waited| {
+            let line = format!("benchside wait {line}");
+            let cli = <crate::args::Cli as clap::Parser>::parse_from(line.split(' '));
+            let Some(Command::Wait { until, .. }) = cli.command else {
+                panic!("not a wait");
+            };
+            why_not(waited, unmet(&until).as_deref()).unwrap_or_default()
+        };
+        for (line, picture) in [
+            ("match a.png", ": the picture does not look like a.png"),
+            ("match -", ": the picture does not look like the PNG"),
+            ("differ b/a.png", ": the picture still looks like b/a.png"),
+            (
+                "differ - --still 1s",
+                ": the picture still looks like the PNG",
+            ),
+            ("stable 1s", ""),
+        ] {
+            let expected = format!("the time is over{picture}");
+            assert_eq!(why(line, &over(&[], &[])), expected, "{line}");
+        }
+        // It differs, but only since a moment ago.
+        let late = why("differ a.png --still 1s", &over(&[], &[part]));
+        assert_eq!(late, "the time is over");
+        let moving = why("differ a.png --still 1s", &over(&[part], &[part]));
+        assert!(moving.contains("does not come to rest"), "{moving}");
     }
 
     #[test]

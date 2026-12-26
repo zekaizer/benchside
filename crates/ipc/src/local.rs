@@ -152,6 +152,7 @@ mod tests {
                 version: VERSION.into(),
                 pid: self.0,
                 device: None,
+                wanted: None,
                 state: String::new(),
             }
         }
@@ -165,6 +166,7 @@ mod tests {
             Ok(Acted {
                 picture: None,
                 waited: None,
+                unseen: false,
             })
         }
         fn connect(&self) -> Result<(), String> {

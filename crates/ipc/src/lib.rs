@@ -43,8 +43,8 @@ pub trait Owner: Send + Sync {
     /// Capture in the mode nearest to `wanted`. Returns it once the stream
     /// runs in it.
     fn use_mode(&self, wanted: WantedMode) -> Result<Mode, String>;
-    /// Change the picture settings, for as long as the owner runs. An empty
-    /// change only asks. Returns what is set then.
+    /// Change the picture settings, which are kept for the next owner of this
+    /// device. An empty change only asks. Returns what is set then.
     fn picture(&self, change: PictureChange) -> Result<Picture, String>;
     /// Let the input of the person at the window through to the target, or
     /// not. Once it is off, nothing is down because of the window.
@@ -92,6 +92,8 @@ pub struct About {
     pub pid: u32,
     /// The device in use, if there is one.
     pub device: Option<DeviceName>,
+    /// The device that it wants to use, while it has none in use.
+    pub wanted: Option<WantedDevice>,
     /// In words.
     pub state: String,
 }
@@ -101,6 +103,14 @@ pub struct DeviceName {
     pub serial: Option<String>,
     /// USB bus and ports.
     pub place: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WantedDevice {
+    pub serial: Option<String>,
+    /// USB bus and ports, if it is certain that it is the one there: two can have one
+    /// serial number.
+    pub place: Option<String>,
 }
 
 /// Pixels, from the top left corner of what it is a part of.
@@ -164,6 +174,10 @@ pub struct Acted {
     pub picture: Option<Region>,
     /// How the wait after it ended, if there was one.
     pub waited: Option<Waited>,
+    /// The target did not see the keyboard and mouse when the input was sent, as far as
+    /// the owner knows. One that sleeps may still wake from it.
+    #[serde(default)]
+    pub unseen: bool,
 }
 
 /// A capture mode.

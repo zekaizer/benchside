@@ -424,6 +424,14 @@ mod tests {
     }
 
     #[test]
+    fn a_part_of_a_word_or_a_number_is_found() {
+        let line = [piece("Looking at 17 files", (0, 0))];
+        for wanted in ["ok", "king", "7", "at 1"] {
+            assert_eq!(found(wanted, &line).len(), 1, "{wanted}");
+        }
+    }
+
+    #[test]
     fn a_part_of_a_word_is_not_a_number() {
         let looking = [piece("Looking for option IO", (0, 0))];
         for number in ["100", "10", "1"] {

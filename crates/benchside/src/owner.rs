@@ -6,12 +6,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use device::bars::Area;
-use device::input::{Action, Button, Input, POSITION_MAX};
-use device::{Handle, Live, Mode, PictureSettings, State, text};
+use device::input::{self, Action, Button, Input, POSITION_MAX};
+use device::{Handle, Live, Mode, PictureSettings, State, Unit, Wanted, text};
 use diag::{Sample, Snapshot};
 use ipc::{
     About, Acted, Condition, DeviceName, Gone, Keep, Modes, Picture, PictureChange, Region,
-    Screenshot, Sharpness, Step, Wait, Waited, WantedMode,
+    Screenshot, Sharpness, Step, Wait, Waited, WantedDevice, WantedMode,
 };
 
 use crate::gate::Gate;
@@ -123,8 +123,7 @@ impl Owner {
     fn reference(&self, watch: &Watch, png: &[u8]) -> Result<Reference, String> {
         let reference = watch.reference(png)?;
         if let Ok(live) = self.live() {
-            let (width, height) = live.picture.size();
-            reference.check(width, height)?;
+            reference.check(live.picture.size(), live.picture.area())?;
         }
         Ok(reference)
     }
@@ -185,10 +184,22 @@ impl Owner {
         })
     }
 
-    /// The wait behind an input that the target has.
-    fn finish_after(&self, then: Option<Prepared>, gone: Gone) -> Result<Option<Waited>, String> {
+    /// What came of an input that the chip just took, once the wait behind it has ended.
+    fn acted(
+        &self,
+        input: &Input,
+        picture: Option<Region>,
+        then: Option<Prepared>,
+        gone: Gone,
+    ) -> Result<Acted, String> {
+        // Now: later it may restart because of the input, or have woken without it.
+        let unseen = unseen(&input.state());
         let waited = then.map(|prepared| self.finish(prepared, gone)).transpose();
-        waited.map_err(|e| format!("the target has the input, but the wait failed: {e}"))
+        Ok(Acted {
+            picture,
+            waited: waited.map_err(|e| not_waited(&e, unseen))?,
+            unseen,
+        })
     }
 
     /// The target's picture now, and where it is in the frame.
@@ -206,6 +217,23 @@ impl Owner {
         }
         let picture = live.picture;
         Ok((newest(&picture, from)?, picture.area()))
+    }
+}
+
+/// Of an input, instead of that the target has it.
+pub const UNSEEN: &str = "the target did not see the keyboard and mouse: \
+                          check its USB cable, unless it was off, asleep or restarting";
+
+/// The chip is there, but the target does not see the keyboard and mouse.
+fn unseen(input: &input::State) -> bool {
+    matches!(input, input::State::Ready(info) if !info.connected)
+}
+
+/// Why the wait behind an input that the chip took has no result.
+fn not_waited(why: &str, unseen: bool) -> String {
+    match unseen {
+        true => format!("the wait failed: {why}; {UNSEEN}"),
+        false => format!("the target has the input, but the wait failed: {why}"),
     }
 }
 
@@ -264,10 +292,8 @@ impl ipc::Owner for Owner {
         About {
             version: ipc::VERSION.into(),
             pid: std::process::id(),
-            device: unit.map(|u| DeviceName {
-                serial: u.serial.clone(),
-                place: u.location.to_string(),
-            }),
+            device: unit.map(name_of),
+            wanted: wanted(&state, &self.device.wanted()),
             state: state.to_string(),
         }
     }
@@ -282,10 +308,7 @@ impl ipc::Owner for Owner {
         let live = self.live()?;
         if steps == [Step::ReleaseAll] {
             live.input.stop().wait().map_err(|e| e.to_string())?;
-            return Ok(Acted {
-                picture: None,
-                waited: None,
-            });
+            return self.acted(&live.input, None, None, gone);
         }
         let picture = live.picture.area();
         let actions = steps
@@ -298,10 +321,8 @@ impl ipc::Owner for Owner {
         let sent = live.input.send(actions).wait_unless(gone);
         sent.map_err(|e| e.to_string())?;
         let placed = steps.iter().any(|s| matches!(s, Step::MoveTo { .. }));
-        Ok(Acted {
-            picture: placed.then(|| region_of(picture)),
-            waited: self.finish_after(then, gone)?,
-        })
+        let picture = placed.then(|| region_of(picture));
+        self.acted(&live.input, picture, then, gone)
     }
 
     fn type_text(&self, text: &str, then: Option<Wait>, gone: Gone) -> Result<Acted, String> {
@@ -313,10 +334,7 @@ impl ipc::Owner for Owner {
             .transpose()?;
         let typed = input.send(strokes).wait_unless(gone);
         typed.map_err(|e| e.to_string())?;
-        Ok(Acted {
-            picture: None,
-            waited: self.finish_after(then, gone)?,
-        })
+        self.acted(&input, None, then, gone)
     }
 
     fn connect(&self) -> Result<(), String> {
@@ -405,6 +423,38 @@ impl ipc::Owner for Owner {
         let mut now = Snapshot::default();
         self.values.sample(&mut now);
         serde_json::to_value(now.values).map_err(|e| e.to_string())
+    }
+}
+
+/// The device to use as soon as that is possible. Without its place if the one that was
+/// chosen or in use `before` was at another: this may be its twin.
+fn wanted(state: &State, before: &Wanted) -> Option<WantedDevice> {
+    let unit = match state {
+        State::Waiting(Wanted::Serial(serial)) => {
+            return Some(WantedDevice {
+                serial: Some(serial.clone()),
+                place: None,
+            });
+        }
+        State::Waiting(Wanted::Unit(unit))
+        | State::Opening(unit)
+        | State::NotSetUp(unit)
+        | State::Lent(unit) => unit,
+        State::Failed { unit, .. } => unit.as_ref()?,
+        State::Waiting(Wanted::Any) | State::Choose(_) | State::Live(_) => return None,
+    };
+    let moved = matches!(before, Wanted::Unit(before) if before != unit);
+    let DeviceName { serial, place } = name_of(unit);
+    Some(WantedDevice {
+        serial,
+        place: (!moved).then_some(place),
+    })
+}
+
+pub fn name_of(unit: &Unit) -> DeviceName {
+    DeviceName {
+        serial: unit.serial.clone(),
+        place: unit.location.to_string(),
     }
 }
 
@@ -529,6 +579,8 @@ fn action(step: Step, picture: Area) -> Option<Action> {
 
 #[cfg(test)]
 mod tests {
+    use device::Location;
+
     use super::*;
 
     const PICTURE: Area = Area {
@@ -548,8 +600,89 @@ mod tests {
     }
 
     #[test]
+    fn a_target_that_does_not_see_the_keyboard_is_told_apart() {
+        let ready = |connected| {
+            input::State::Ready(input::Info {
+                version: 0x38,
+                connected,
+                num_lock: false,
+                caps_lock: false,
+                scroll_lock: false,
+            })
+        };
+        assert!(unseen(&ready(false)));
+        assert!(!unseen(&ready(true)));
+        // Not known.
+        assert!(!unseen(&input::State::Unavailable("no port".into())));
+        assert!(!unseen(&input::State::Disconnected));
+    }
+
+    #[test]
+    fn a_wait_that_failed_does_not_say_that_an_unseen_input_arrived() {
+        assert_eq!(
+            not_waited("no signal", false),
+            "the target has the input, but the wait failed: no signal"
+        );
+        assert_eq!(
+            not_waited("no signal", true),
+            "the wait failed: no signal; the target did not see the keyboard and mouse: \
+             check its USB cable, unless it was off, asleep or restarting"
+        );
+    }
+
+    #[test]
     fn a_connection_checks_the_version_of_the_program() {
         assert_eq!(ipc::VERSION, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn an_owner_without_a_device_tells_which_one_it_wants() {
+        let unit = |serial: Option<&str>| Unit {
+            serial: serial.map(str::to_string),
+            location: Location {
+                bus: "01".into(),
+                ports: vec![2],
+            },
+        };
+        let a = || unit(Some("A1"));
+        let failed = |unit| State::Failed {
+            unit,
+            why: "busy".into(),
+        };
+        let wants = |serial: Option<&str>, place: Option<&str>| {
+            Some(WantedDevice {
+                serial: serial.map(str::to_string),
+                place: place.map(str::to_string),
+            })
+        };
+        let named = State::Waiting(Wanted::Serial("A1".into()));
+        assert_eq!(wanted(&named, &Wanted::Any), wants(Some("A1"), None));
+        let opening = State::Opening(unit(None));
+        assert_eq!(wanted(&opening, &Wanted::Any), wants(None, Some("01-2")));
+        // The one that was in use was at another place: this may be its twin.
+        let mut before = a();
+        before.location.ports = vec![3];
+        let twin = wanted(&failed(Some(a())), &Wanted::Unit(before));
+        assert_eq!(twin, wants(Some("A1"), None));
+        for state in [
+            State::Waiting(Wanted::Unit(a())),
+            State::Opening(a()),
+            State::NotSetUp(a()),
+            State::Lent(a()),
+            failed(Some(a())),
+        ] {
+            let expected = wants(Some("A1"), Some("01-2"));
+            for before in [Wanted::Any, Wanted::Unit(a())] {
+                assert_eq!(wanted(&state, &before), expected, "{state}");
+            }
+        }
+        for state in [
+            State::Waiting(Wanted::Any),
+            State::Choose(vec![a(), unit(Some("B2"))]),
+            failed(None),
+        ] {
+            assert_eq!(wanted(&state, &Wanted::Any), None, "{state}");
+        }
     }
 
     #[test]

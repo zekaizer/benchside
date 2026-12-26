@@ -277,6 +277,20 @@ fn an_unplugged_device_is_taken_again_and_no_other() {
 }
 
 #[test]
+fn the_unit_that_was_in_use_stays_the_wanted_one_if_its_twin_is_found() {
+    let twins = [unit("A", 1), unit("A", 2)];
+    let b = Bench::new(&twins, Wanted::Unit(twins[0].clone()));
+    b.until("live A #1");
+    b.usb.0.lock().unwrap().broken = Some("busy".into());
+    b.plug(&twins[1..]);
+    b.end_stream("unplugged");
+    b.until("failed A: busy");
+    let device = b.device.handle();
+    assert!(matches!(device.state(), State::Failed { unit: Some(u), .. } if u == twins[1]));
+    assert_eq!(device.wanted(), Wanted::Unit(twins[0].clone()));
+}
+
+#[test]
 fn another_device_can_be_chosen_while_one_is_in_use() {
     let both = [unit("A", 1), unit("B", 2)];
     let b = Bench::new(&both[..1], Wanted::Any);
@@ -381,7 +395,7 @@ fn changes_of_the_bars_and_of_the_settings_are_told_once() {
     let (events, _inbox) = mpsc::channel();
     let mut worker = Worker {
         bus: usb.clone(),
-        wanted: Wanted::Any,
+        wanted: Arc::new(Mutex::new(Wanted::Any)),
         mode: None,
         settings: Arc::default(),
         attached: Arc::default(),

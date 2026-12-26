@@ -214,12 +214,15 @@ impl Watch {
 }
 
 impl Reference {
-    /// An error if no picture in a `width` x `height` frame has the size of the PNG:
-    /// it is of a part that was not named, and would differ at once and never match.
-    pub fn check(&self, width: u32, height: u32) -> Result<(), String> {
+    /// An error if no picture in a frame of the size `frame` has the size of the PNG:
+    /// it is of a part that was not named, was made smaller or is of another mode, and
+    /// would differ at once and never match. `picture` is the one that a screenshot now has.
+    pub fn check(&self, frame: (u32, u32), picture: Area) -> Result<(), String> {
         match self.picture {
-            Some((w, h)) if !can_be((w, h), (width, height)) => Err(format!(
-                "the PNG is {w}x{h}, which is no whole picture: name the part that it shows with --region"
+            Some((w, h)) if !can_be((w, h), frame) => Err(format!(
+                "the PNG is {w}x{h} and the picture {}x{}: if it shows a part, name that with \
+                 --region. If it was made with --shrink or in another mode, take it again",
+                picture.width, picture.height
             )),
             _ => Ok(()),
         }
@@ -659,7 +662,9 @@ mod tests {
     fn a_png_of_a_part_that_was_not_named_is_an_error() {
         let check = |picture| {
             let parts = vec![];
-            Reference { picture, parts }.check(1920, 1080)
+            // Between bars at the left and at the right.
+            let now = area_of(region(128, 0, 1664, 1080));
+            Reference { picture, parts }.check((1920, 1080), now)
         };
         // The whole frame, 4:3 and 2.39:1 between bars, and one whose part was named.
         for size in [(1920, 1080), (1440, 1080), (1351, 1080), (1920, 804)] {
@@ -678,6 +683,11 @@ mod tests {
             let why = check(Some(size)).unwrap_err();
             assert!(why.contains("--region"), "{size:?}: {why}");
         }
+        assert_eq!(
+            check(Some((832, 540))).unwrap_err(),
+            "the PNG is 832x540 and the picture 1664x1080: if it shows a part, name that with \
+             --region. If it was made with --shrink or in another mode, take it again"
+        );
     }
 
     #[test]

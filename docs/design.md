@@ -75,9 +75,10 @@ for 5 seconds or is back for as long, and when the person asks for it with the r
 or in "Recovery". Anything that is not black ends the message at once.
 
 **Without a device in use** the middle of the window says what is missing: none is
-attached, it was unplugged, or why it cannot be used. If several are attached, it has
-a button for each. On Windows, a device that is not set up has the button "Set up".
-If the last change of the driver of this device failed, the reason is below until the
+attached, it was unplugged, or why it cannot be used. If several are attached, it has a
+button for each. If another Benchside of the same user and version has the device, its
+process is named. On Windows, a device that is not set up has the button "Set up". If
+the last change of the driver of this device failed, the reason is below until the
 device is in use. A restart of Windows that is still needed is said there too.
 
 **Menus** hold what is done in one or two clicks: Send, Mouse, Sound, View,

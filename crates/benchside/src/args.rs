@@ -20,7 +20,10 @@ use crate::models::addresses;
 /// are done and with 2 on an error; `wait` and `--wait` end with 1 when the time
 /// is over.
 #[derive(Debug, Parser)]
-#[command(name = "benchside")]
+#[command(
+    name = "benchside",
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("BENCHSIDE_BUILD"), ")")
+)]
 pub struct Cli {
     /// The device to use; needed when there are several
     #[arg(long, value_name = "SERIAL", global = true)]
@@ -125,9 +128,10 @@ pub enum Command {
     },
     /// Show how the device changes the picture, or set it
     ///
-    /// The device changes the picture before Benchside gets it: by default it
-    /// sharpens it. `--sharpness off --colour-processing off` gives the picture
-    /// nearest to what the target sends. The values stay until Benchside ends.
+    /// The device can change the picture before Benchside gets it, such as sharpen
+    /// it. Benchside starts with the picture nearest to what the target sends. A
+    /// value set here is kept for this device, also for the next start and for the
+    /// window; --reset undoes all of them.
     Picture {
         #[command(flatten)]
         change: Adjust,
@@ -350,13 +354,19 @@ pub enum WaitFor {
     },
     /// This text is in the picture, in one line; prints where, as --wait does
     ///
-    /// Also if it was there before the wait began, unless --new is there: the text of a
-    /// command that was typed counts too. The line around it, as it was read, goes to the
+    /// A part of a word or a number is enough: `ok` is found in `Looking`, and 7 in 17. So
+    /// wait for more of the line, such as `status: ok`. A single letter or digit is often
+    /// found where it is not.
+    ///
+    /// What was there before the wait began counts too, such as the text of a command that
+    /// was typed, unless --new is there. The line around it, as it was read, goes to the
     /// standard error; so does the line most like it if the time is over.
     ///
     /// It is read with the models that `ocr install` installs. Spaces do not count, nor
     /// do upper and lower case and what is easily mixed up, such as 0 and O or 1, l and
-    /// I. This is stricter within words: `ok` is not in `to keep`, nor 100 in `Looking`.
+    /// I. But the end of one word and the beginning of the next are not one word: `ok` is
+    /// not found in `to keep`. Nor are letters within a word taken for a number, unless
+    /// they could well be one: 100 is not found in `Looking`.
     /// A label that goes over two lines is not found: wait for one of its lines.
     ///
     /// A text that comes and goes while a picture is being read is missed: reading takes
@@ -397,7 +407,7 @@ pub struct Then {
     /// them; to the standard error if --save writes to the standard output.
     /// Nothing is printed if the picture is as before.
     ///
-    /// Without it the command ends when the target has the input, about 0.1 s
+    /// Without it the command ends when the keyboard chip has the input, about 0.1 s
     /// before the picture shows what came of it. 300ms is longer than that and
     /// shorter than the blinking of a cursor. --region, --ignore, --tolerance,
     /// --timeout, --save, --save-region and --shrink go with it, as `benchside wait
@@ -511,6 +521,19 @@ mod tests {
             "benchside wait stable 1s --device 12345678",
         ] {
             assert_eq!(parse(line).unwrap().wanted(), named, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_version_and_the_build_are_told() {
+        let expected = format!("benchside {} ({})\n", ipc::VERSION, crate::BUILD);
+        for line in ["benchside --version", "benchside -V"] {
+            let told = parse(line).unwrap_err();
+            assert_eq!(
+                (told.exit_code(), told.to_string()),
+                (0, expected.clone()),
+                "{line}"
+            );
         }
     }
 

@@ -38,6 +38,7 @@ impl Values {
 
 impl Sample for Values {
     fn sample(&self, out: &mut Snapshot) {
+        out.text("version", ipc::VERSION);
         out.text("build", BUILD);
         out.gauge("uptime_s", self.started.elapsed().as_secs_f64());
         let state = self.device.state();
@@ -54,6 +55,28 @@ impl Sample for Values {
         }
         for part in &self.more {
             part.sample(out);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use device::{Device, Wanted};
+    use diag::Value;
+
+    use super::*;
+
+    #[test]
+    fn the_values_name_the_version_and_the_build() {
+        let nowhere = Wanted::Serial("none".into());
+        let device = Device::start(nowhere, (), Arc::new(|| {}));
+        let mut now = Snapshot::default();
+        Values::new(device.handle(), None, Vec::new()).sample(&mut now);
+        for (name, text) in [("version", ipc::VERSION), ("build", BUILD)] {
+            let expected = Value::Text(text.into());
+            assert_eq!(now.values.get(name), Some(&expected), "{name}");
         }
     }
 }

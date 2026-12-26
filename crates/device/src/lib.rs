@@ -257,6 +257,7 @@ enum Event {
 #[derive(Clone)]
 pub struct Handle {
     state: Arc<Mutex<State>>,
+    wanted: Arc<Mutex<Wanted>>,
     settings: Arc<Mutex<PictureSettings>>,
     attached: Arc<Mutex<Vec<Unit>>>,
     events: Sender<Event>,
@@ -265,6 +266,12 @@ pub struct Handle {
 impl Handle {
     pub fn state(&self) -> State {
         self.state.lock().unwrap().clone()
+    }
+
+    /// What it looks for: the unit that was chosen or used last, if there was one. By
+    /// its serial number that can lead to another unit than this.
+    pub fn wanted(&self) -> Wanted {
+        self.wanted.lock().unwrap().clone()
     }
 
     /// The devices that were attached at the last look. While one is in use,
@@ -344,12 +351,13 @@ impl Device {
 
     fn on(bus: impl Bus, wanted: Wanted, memory: Box<dyn Memory>, notify: Notify) -> Device {
         let state = Arc::new(Mutex::new(State::Waiting(wanted.clone())));
+        let wanted = Arc::new(Mutex::new(wanted));
         let settings = Arc::new(Mutex::new(PictureSettings::UNCHANGED));
         let attached = Arc::<Mutex<Vec<Unit>>>::default();
         let (events, inbox) = mpsc::channel();
         let worker = Worker {
             bus,
-            wanted,
+            wanted: wanted.clone(),
             state: state.clone(),
             mode: None,
             settings: settings.clone(),
@@ -370,6 +378,7 @@ impl Device {
         Device {
             handle: Handle {
                 state,
+                wanted,
                 settings,
                 attached,
                 events,
@@ -399,7 +408,8 @@ impl Drop for Device {
 /// The device's thread.
 struct Worker<B> {
     bus: B,
-    wanted: Wanted,
+    /// For [`Handle::wanted`].
+    wanted: Arc<Mutex<Wanted>>,
     /// The one to use instead of the usual one.
     mode: Option<Mode>,
     settings: Arc<Mutex<PictureSettings>>,
@@ -465,12 +475,12 @@ impl<B: Bus> Worker<B> {
                 }
                 (Err(RecvTimeoutError::Timeout), _) => self.look(),
                 (Ok(Event::Choose(unit)), phase @ Phase::Streaming { .. })
-                    if self.wanted == Wanted::Unit(unit.clone()) =>
+                    if self.wanted() == Wanted::Unit(unit.clone()) =>
                 {
                     phase
                 }
                 (Ok(Event::Choose(unit)), phase) => {
-                    self.wanted = Wanted::Unit(unit.clone());
+                    *self.wanted.lock().unwrap() = Wanted::Unit(unit.clone());
                     self.busy = 0;
                     self.set(State::Opening(unit));
                     drop(phase);
@@ -499,16 +509,16 @@ impl<B: Bus> Worker<B> {
                     self.busy = 0;
                     // A missing one would be said to be opened until the next look.
                     let unplugged = matches!(*self.state.lock().unwrap(), State::Waiting(_));
-                    if !unplugged && let Wanted::Unit(unit) = &self.wanted {
-                        self.set(State::Opening(unit.clone()));
+                    if !unplugged && let Wanted::Unit(unit) = self.wanted() {
+                        self.set(State::Opening(unit));
                     }
                     drop(phase);
                     self.look_again()
                 }
                 (Ok(Event::UseMode(mode)), Phase::Streaming { stream, .. }) => {
                     self.mode = Some(mode);
-                    if let Wanted::Unit(unit) = &self.wanted {
-                        self.set(State::Opening(unit.clone()));
+                    if let Wanted::Unit(unit) = self.wanted() {
+                        self.set(State::Opening(unit));
                     }
                     drop(stream);
                     self.look_again()
@@ -597,14 +607,18 @@ impl<B: Bus> Worker<B> {
         Ok(attached)
     }
 
+    fn wanted(&self) -> Wanted {
+        self.wanted.lock().unwrap().clone()
+    }
+
     /// The device to use, or the state that the lack of one means.
     fn find(&mut self) -> Result<Unit, State> {
         let attached = self
             .list()
             .map_err(|why| State::Failed { unit: None, why })?;
-        match choose(&attached, &self.wanted) {
+        match choose(&attached, &self.wanted()) {
             Choice::One(unit) => Ok(unit),
-            Choice::Wait => Err(State::Waiting(self.wanted.clone())),
+            Choice::Wait => Err(State::Waiting(self.wanted())),
             Choice::Several(units) => Err(State::Choose(units)),
         }
     }
@@ -664,7 +678,7 @@ impl<B: Bus> Worker<B> {
         self.started = generation;
         self.noted = (None, None);
         self.busy = 0;
-        self.wanted = Wanted::Unit(unit.clone());
+        *self.wanted.lock().unwrap() = Wanted::Unit(unit.clone());
         self.set(State::Live(Box::new(Live {
             unit,
             mode: stream.mode,
