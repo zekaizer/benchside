@@ -10,6 +10,7 @@ use device::Notify;
 use device::bars::Area;
 use device::picture::{BAND_ROWS, Picture};
 use diag::{Sample, Snapshot};
+use eframe::egui::epaint::ViewportInPixels;
 use eframe::egui::{PaintCallbackInfo, Painter, Rect};
 use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, ScreenDescriptor, wgpu};
 
@@ -194,6 +195,7 @@ pub fn detach(gpu: &egui_wgpu::RenderState) {
 /// the screen, so they are only repeated.
 pub fn paint(painter: &Painter, rect: Rect, area: Area, visible: [f32; 4], whole: bool) {
     let paint = Paint {
+        rect,
         area,
         visible,
         whole,
@@ -202,6 +204,7 @@ pub fn paint(painter: &Painter, rect: Rect, area: Area, visible: [f32; 4], whole
 }
 
 struct Paint {
+    rect: Rect,
     area: Area,
     visible: [f32; 4],
     whole: bool,
@@ -214,7 +217,7 @@ impl CallbackTrait for Paint {
         &self,
         _: &wgpu::Device,
         queue: &wgpu::Queue,
-        _: &ScreenDescriptor,
+        screen: &ScreenDescriptor,
         encoder: &mut wgpu::CommandEncoder,
         resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
@@ -224,7 +227,11 @@ impl CallbackTrait for Paint {
                 r.renderer.convert(encoder);
             }
             r.prepared.store(uploaded, Ordering::Relaxed);
-            r.renderer.show(queue, self.area, self.visible, self.whole);
+            let (scale, window) = (screen.pixels_per_point, screen.size_in_pixels);
+            let viewport = ViewportInPixels::from_points(&self.rect, scale, window);
+            let size = [viewport.width_px as f32, viewport.height_px as f32];
+            r.renderer
+                .show(queue, self.area, self.visible, size, self.whole);
         }
         Vec::new()
     }
@@ -303,7 +310,9 @@ mod tests {
         });
         let second = Duration::from_secs(1);
         uploaded.recv_timeout(10 * second).expect("an upload");
+        let rect = Rect::from_min_size(Default::default(), [2.0, 2.0].into());
         let paint = Paint {
+            rect,
             area: picture.whole(),
             visible: [0.0, 0.0, 2.0, 2.0],
             whole: true,
@@ -320,7 +329,6 @@ mod tests {
         // As egui does while the system gives the window nothing to paint on.
         drop(prepare());
         let encoder = prepare();
-        let rect = Rect::from_min_size(Default::default(), [2.0, 2.0].into());
         let info = PaintCallbackInfo {
             viewport: rect,
             clip_rect: rect,
@@ -334,6 +342,59 @@ mod tests {
         assert_eq!(painted.frames.load(Ordering::Relaxed), 1);
         publisher.publish(&mut [16, 128].repeat(4));
         uploaded.recv_timeout(10 * second).expect("the next upload");
+    }
+
+    #[test]
+    fn a_picture_is_made_smaller_for_the_pixels_of_the_screen() {
+        let (device, queue) = gpu::device();
+        let area = Area {
+            x: 0,
+            y: 0,
+            width: 12,
+            height: 24,
+        };
+        let frame: Vec<u8> = (0..12 * 24)
+            .flat_map(|i| [if i % 5 == 0 { 235 } else { 16 }, 128])
+            .collect();
+        let renderer = Renderer::new(&device, RGB, (12, 24));
+        renderer.uploader().upload(&queue, &frame, 0, 24);
+        let mut resources = CallbackResources::default();
+        resources.insert(Resources {
+            renderer,
+            pump: Pump {
+                stop: Arc::default(),
+                uploaded: Arc::new(AtomicU64::new(1)),
+                arrived: Arc::new(Mutex::new(Instant::now())),
+                converted: Arc::default(),
+                thread: None,
+            },
+            prepared: AtomicU64::new(0),
+            painted: Arc::default(),
+        });
+        // 8 x 8 pixels.
+        let rect = Rect::from_min_size(Default::default(), [4.0, 4.0].into());
+        let paint = Paint {
+            rect,
+            area,
+            visible: [0.0, 0.0, 12.0, 24.0],
+            whole: false,
+        };
+        let screen = ScreenDescriptor {
+            size_in_pixels: [8, 8],
+            pixels_per_point: 2.0,
+        };
+        let mut encoder = device.create_command_encoder(&Default::default());
+        paint.prepare(&device, &queue, &screen, &mut encoder, &mut resources);
+        let info = PaintCallbackInfo {
+            viewport: rect,
+            clip_rect: rect,
+            pixels_per_point: 2.0,
+            screen_size_px: [8, 8],
+        };
+        let seen = gpu::read(&device, &queue, encoder, (8, 8), |pass| {
+            paint.paint(info, pass, &resources);
+        });
+        assert_eq!(seen, gpu::render(&frame, (12, 24), area, (8, 8)));
     }
 
     #[test]

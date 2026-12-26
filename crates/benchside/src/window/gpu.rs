@@ -24,8 +24,9 @@ struct Step {
 pub struct Uploader(wgpu::Texture);
 
 /// As in `scale.wgsl`: left and top, width and height of what shows, the first
-/// and the last pixel to use, whether to repeat pixels, padding.
-type Params = [f32; 10];
+/// and the last pixel to use, the scale across and down, whether to repeat
+/// pixels, padding.
+type Params = [f32; 12];
 
 pub const RGB: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
@@ -67,6 +68,12 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let linear = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("linear"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let yuy2_view = yuy2.create_view(&Default::default());
         let convert = Step::new(
             device,
@@ -85,6 +92,7 @@ impl Renderer {
             &[
                 wgpu::BindingResource::TextureView(&rgb),
                 params.as_entire_binding(),
+                wgpu::BindingResource::Sampler(&linear),
             ],
         );
         Renderer {
@@ -119,9 +127,16 @@ impl Renderer {
     }
 
     /// What [`Renderer::draw`] shows: `visible` in pixels of the frame (left,
-    /// top, width, height), filtered with pixels of `area` only. `repeat`: not
-    /// filtered.
-    pub fn show(&self, queue: &wgpu::Queue, area: Area, visible: [f32; 4], repeat: bool) {
+    /// top, width, height), filtered with pixels of `area` only, in a viewport
+    /// of `size` pixels. `repeat`: not filtered.
+    pub fn show(
+        &self,
+        queue: &wgpu::Queue,
+        area: Area,
+        visible: [f32; 4],
+        size: [f32; 2],
+        repeat: bool,
+    ) {
         let [x, y, w, h] = [area.x, area.y, area.width, area.height].map(|v| v as f32);
         let [left, top, width, height] = visible;
         let params: Params = [
@@ -133,6 +148,8 @@ impl Renderer {
             y,
             x + w - 1.0,
             y + h - 1.0,
+            (size[0] / width).min(1.0),
+            (size[1] / height).min(1.0),
             f32::from(repeat),
             0.0,
         ];
@@ -258,7 +275,7 @@ pub mod tests {
     }
 
     /// Upload `frame`, show `area` of it at `out` pixels, read RGBA back.
-    fn render(frame: &[u8], size: (u32, u32), area: Area, out: (u32, u32)) -> Vec<[u8; 4]> {
+    pub fn render(frame: &[u8], size: (u32, u32), area: Area, out: (u32, u32)) -> Vec<[u8; 4]> {
         let all = [area.x, area.y, area.width, area.height].map(|v| v as f32);
         render_part(frame, size, area, all, false, out)
     }
@@ -274,7 +291,7 @@ pub mod tests {
         let (device, queue) = device();
         let r = Renderer::new(&device, RGB, size);
         r.uploader().upload(&queue, frame, 0, size.1);
-        r.show(&queue, area, visible, repeat);
+        r.show(&queue, area, visible, [out.0 as f32, out.1 as f32], repeat);
         let mut encoder = device.create_command_encoder(&Default::default());
         r.convert(&mut encoder);
         read(&device, &queue, encoder, out, |pass| r.draw(pass))
@@ -447,5 +464,105 @@ pub mod tests {
         let out = render(&ramp(8, 4), (8, 4), area, (4, 2));
         near(out[0], grey(16 + 2 + 16));
         near(out[7], grey(16 + 5 + 32));
+    }
+
+    /// Grey frame whose pixel at x, y has the luma that `luma` gives.
+    fn drawn(w: u32, h: u32, luma: impl Fn(u32, u32) -> u8) -> Vec<u8> {
+        let pixels = (0..h).flat_map(|y| (0..w).map(move |x| (x, y)));
+        pixels.flat_map(|(x, y)| [luma(x, y), 128]).collect()
+    }
+
+    #[test]
+    fn a_thin_line_is_as_bright_wherever_it_is_in_a_smaller_picture() {
+        let (w, h) = (48, 48);
+        for out in [32, 24, 16] {
+            for at in 0..w {
+                let upright = drawn(w, h, |x, _| if x == at { 235 } else { 16 });
+                let level = drawn(w, h, |_, y| if y == at { 235 } else { 16 });
+                let upright = render(&upright, (w, h), whole(w, h), (out, out));
+                let level = render(&level, (w, h), whole(w, h), (out, out));
+                let n = out as usize;
+                let across: u32 = (0..n).map(|x| u32::from(upright[n * 5 + x][0])).sum();
+                let down: u32 = (0..n).map(|y| u32::from(level[n * y + 5][0])).sum();
+                // Up to an eighth more: beside the line, less than black is black.
+                let whole = 255 * out / w;
+                // The pixels at the edges repeat, which counts others less.
+                let least = match (4..w - 4).contains(&at) {
+                    true => whole,
+                    false => whole * 7 / 8,
+                };
+                for sum in [across, down] {
+                    assert!(
+                        (least - 2..=whole * 9 / 8 + 2).contains(&sum),
+                        "line {at} at {out}: {sum}, not {whole}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pixels_too_small_to_see_become_their_mean() {
+        let (w, h) = (48, 48);
+        let board = drawn(w, h, |x, y| if (x + y) % 2 == 0 { 235 } else { 16 });
+        // Beside the edges, whose pixels repeat.
+        let visible = [12.0, 12.0, 24.0, 24.0];
+        for out in [16, 8] {
+            for pixel in render_part(&board, (w, h), whole(w, h), visible, false, (out, out)) {
+                near(pixel, [128; 3]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_smaller_plain_picture_stays_plain() {
+        let plain = drawn(48, 48, |_, _| 126);
+        for out in [47, 31, 16, 5] {
+            for pixel in render(&plain, (48, 48), whole(48, 48), (out, out)) {
+                near(pixel, [128; 3]);
+            }
+        }
+    }
+
+    #[test]
+    fn enlarged_pixels_blend_with_their_neighbours_in_the_area() {
+        let area = Area {
+            x: 2,
+            y: 1,
+            width: 4,
+            height: 2,
+        };
+        let inside = [[16, 235, 16, 16], [235, 16, 16, 126]];
+        // White around the area, which must not come in.
+        let frame = drawn(8, 4, |x, y| match (x.checked_sub(2), y.checked_sub(1)) {
+            (Some(x @ 0..4), Some(y @ 0..2)) => inside[y as usize][x as usize],
+            _ => 235,
+        });
+        let want = [
+            [0, 1, 145, 255, 225, 81, 0, 0, 0, 0],
+            [0, 32, 142, 234, 193, 68, 0, 0, 7, 9],
+            [128, 128, 135, 133, 93, 28, 0, 24, 59, 69],
+            [255, 225, 129, 31, 0, 0, 7, 59, 112, 129],
+            [255, 255, 126, 0, 0, 0, 10, 70, 129, 148],
+        ];
+        let out = render(&frame, (8, 4), area, (10, 5));
+        for (got, want) in out.iter().zip(want.as_flattened()) {
+            near(*got, [*want; 3]);
+        }
+    }
+
+    #[test]
+    fn a_picture_smaller_in_one_direction_is_as_sharp_in_the_other() {
+        let upright = drawn(8, 48, |x, _| if x % 3 == 0 { 235 } else { 16 });
+        let level = drawn(48, 8, |_, y| if y % 3 == 0 { 235 } else { 16 });
+        let full = render(&upright, (8, 48), whole(8, 48), (16, 48));
+        let low = render(&upright, (8, 48), whole(8, 48), (16, 16));
+        let narrow = render(&level, (48, 8), whole(48, 8), (16, 16));
+        for (i, [r, g, b, _]) in full[..16].iter().enumerate() {
+            for k in 0..16 {
+                near(low[k * 16 + i], [*r, *g, *b]);
+                near(narrow[i * 16 + k], [*r, *g, *b]);
+            }
+        }
     }
 }
