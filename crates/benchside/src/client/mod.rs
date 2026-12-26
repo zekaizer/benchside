@@ -304,7 +304,7 @@ fn choose(
         ([], [first, ..], _) => Err(first.to_string()),
         ([], [], Some(serial)) => Err(format!("no running Benchside uses {serial}")),
         ([], [], None) => {
-            Err("Benchside is not running: open it, or start `benchside serve`".into())
+            Err("no Benchside of this user is running: open it, or start `benchside serve`".into())
         }
         (several, _, Some(serial)) => {
             let processes = several.iter().map(|&i| running[i].pid);
@@ -823,7 +823,10 @@ mod tests {
         let several = choose(&[&a, &b], &[], None).unwrap_err();
         assert!(several.contains("--device"));
         assert!(choose(&[&a], &[], Some("3")).is_err());
-        assert!(choose(&[], &[], None).is_err());
+        assert_eq!(
+            choose(&[], &[], None).unwrap_err(),
+            "no Benchside of this user is running: open it, or start `benchside serve`"
+        );
     }
 
     #[test]
