@@ -202,6 +202,19 @@ fn tell_beside(file: &Path, text: &str) -> Result<(), String> {
     print_line(text)
 }
 
+/// A line for each, as [`tell_beside`] does. In one write, and after the picture is
+/// saved: who wants only the first line closes the output behind it and goes on.
+fn tell_places<'a>(
+    file: Option<&Path>,
+    places: impl Iterator<Item = &'a Region>,
+) -> Result<(), String> {
+    let lines: Vec<_> = places.map(numbers).collect();
+    match lines.is_empty() {
+        true => Ok(()),
+        false => tell_beside(file.unwrap_or(Path::new("")), &lines.join("\n")),
+    }
+}
+
 /// `key value` per line.
 fn lines(state: &serde_json::Value) -> String {
     let values = state.as_object().into_iter().flatten();
@@ -635,10 +648,6 @@ fn read_until(
     keep: Keep,
 ) -> Result<Done, String> {
     let file = look.save.as_deref();
-    for found in &seen.found {
-        tell_beside(file.unwrap_or(Path::new("")), &numbers(&found.region))?;
-        eprintln!("{}", read_as(found, wanted));
-    }
     let part = match keep {
         Keep::Part(region) => Some(region),
         _ => None,
@@ -654,14 +663,15 @@ fn read_until(
         eprintln!("{}", not_read(seen));
         return Ok(Done::TimedOut);
     }
+    tell_places(file, seen.found.iter().map(|found| &found.region))?;
+    for found in &seen.found {
+        eprintln!("{}", read_as(found, wanted));
+    }
     Ok(Done::Yes)
 }
 
 /// `file`: for the last picture. `told`: for the person or program that asked.
 fn ended(waited: &Waited, file: Option<&Path>, told: Option<String>) -> Result<Done, String> {
-    for part in &waited.changed {
-        tell_beside(file.unwrap_or(Path::new("")), &numbers(part))?;
-    }
     if let Some(told) = told {
         eprintln!("{told}");
     }
@@ -673,6 +683,7 @@ fn ended(waited: &Waited, file: Option<&Path>, told: Option<String>) -> Result<D
         ),
         (None, _) => {}
     }
+    tell_places(file, waited.changed.iter())?;
     Ok(match waited.ended {
         Ended::Met => Done::Yes,
         Ended::Unchanged | Ended::Over { .. } => Done::TimedOut,
