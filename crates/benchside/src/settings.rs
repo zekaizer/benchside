@@ -460,7 +460,8 @@ mod tests {
         let place = Place::new("soon");
         let keeper = place.open();
         keeper.settings().set(Scope::App, &DARK);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // The disk of a busy computer can take many seconds for it.
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !place.file().exists() {
             assert!(Instant::now() < deadline, "nothing was written");
             thread::sleep(Duration::from_millis(20));
