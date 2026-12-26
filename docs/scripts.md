@@ -69,7 +69,7 @@ or `mouse` ends the command once the picture has changed and then stayed the sam
 300 ms. That is longer than the delay and shorter than the blinking of a cursor. It
 ends with 1 if the input was sent and nothing changed within 3 s, or the picture
 did not come to rest within `--timeout`; the standard error then tells which, and where
-the picture still moves. The options of `wait` below go with it too.
+the picture last changed. The options of `wait` below go with it too.
 
 It prints where the picture changed, up to eight parts with the largest first, as
 `--region` takes them. `--save now.png --crop` saves only the first of them:

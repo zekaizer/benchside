@@ -509,7 +509,7 @@ fn why_not(waited: &Waited, unmet: Option<&str>) -> Option<String> {
             _ => "the time is over".to_owned(),
         },
         Ended::Over { moved } => format!(
-            "the picture does not come to rest: it still changes at {}. \
+            "the picture was not at rest for long enough: it last changed at {}. \
              --ignore leaves out what always moves, --region names what to look at",
             moved.iter().map(numbers).collect::<Vec<_>>().join(" ")
         ),
@@ -1031,7 +1031,8 @@ mod tests {
             ..over(&[], &[])
         };
         let moving = over(&[part, part], &[part]);
-        let moves = "the picture does not come to rest: it still changes at 1,2,3,4 1,2,3,4. \
+        let moves = "the picture was not at rest for long enough: it last changed at 1,2,3,4 \
+                     1,2,3,4. \
                      --ignore leaves out what always moves, --region names what to look at";
         for (waited, why) in [
             (unchanged, "nothing changed"),
@@ -1098,7 +1099,7 @@ mod tests {
         let late = why("differ a.png --still 1s", &over(&[], &[part]));
         assert_eq!(late, "the time is over");
         let moving = why("differ a.png --still 1s", &over(&[part], &[part]));
-        assert!(moving.contains("does not come to rest"), "{moving}");
+        assert!(moving.contains("not at rest for long enough"), "{moving}");
     }
 
     #[test]
