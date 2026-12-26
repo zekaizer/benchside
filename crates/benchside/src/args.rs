@@ -397,7 +397,7 @@ pub struct Then {
     /// them; to the standard error if --save writes to the standard output.
     /// Nothing is printed if the picture is as before.
     ///
-    /// Without it the command ends when the target has the input, about 0.1 s
+    /// Without it the command ends when the keyboard chip has the input, about 0.1 s
     /// before the picture shows what came of it. 300ms is longer than that and
     /// shorter than the blinking of a cursor. --region, --ignore, --tolerance,
     /// --timeout, --save, --save-region and --shrink go with it, as `benchside wait

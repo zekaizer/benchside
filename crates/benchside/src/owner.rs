@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use device::bars::Area;
-use device::input::{Action, Button, Input, POSITION_MAX};
+use device::input::{self, Action, Button, Input, POSITION_MAX};
 use device::{Handle, Live, Mode, PictureSettings, State, Unit, Wanted, text};
 use diag::{Sample, Snapshot};
 use ipc::{
@@ -185,10 +185,22 @@ impl Owner {
         })
     }
 
-    /// The wait behind an input that the target has.
-    fn finish_after(&self, then: Option<Prepared>, gone: Gone) -> Result<Option<Waited>, String> {
+    /// What came of an input that the chip just took, once the wait behind it has ended.
+    fn acted(
+        &self,
+        input: &Input,
+        picture: Option<Region>,
+        then: Option<Prepared>,
+        gone: Gone,
+    ) -> Result<Acted, String> {
+        // Now: later it may restart because of the input, or have woken without it.
+        let unseen = unseen(&input.state());
         let waited = then.map(|prepared| self.finish(prepared, gone)).transpose();
-        waited.map_err(|e| format!("the target has the input, but the wait failed: {e}"))
+        Ok(Acted {
+            picture,
+            waited: waited.map_err(|e| not_waited(&e, unseen))?,
+            unseen,
+        })
     }
 
     /// The target's picture now, and where it is in the frame.
@@ -206,6 +218,23 @@ impl Owner {
         }
         let picture = live.picture;
         Ok((newest(&picture, from)?, picture.area()))
+    }
+}
+
+/// Of an input, instead of that the target has it.
+pub const UNSEEN: &str = "the target did not see the keyboard and mouse: \
+                          check its USB cable, unless it was off, asleep or restarting";
+
+/// The chip is there, but the target does not see the keyboard and mouse.
+fn unseen(input: &input::State) -> bool {
+    matches!(input, input::State::Ready(info) if !info.connected)
+}
+
+/// Why the wait behind an input that the chip took has no result.
+fn not_waited(why: &str, unseen: bool) -> String {
+    match unseen {
+        true => format!("the wait failed: {why}; {UNSEEN}"),
+        false => format!("the target has the input, but the wait failed: {why}"),
     }
 }
 
@@ -280,10 +309,7 @@ impl ipc::Owner for Owner {
         let live = self.live()?;
         if steps == [Step::ReleaseAll] {
             live.input.stop().wait().map_err(|e| e.to_string())?;
-            return Ok(Acted {
-                picture: None,
-                waited: None,
-            });
+            return self.acted(&live.input, None, None, gone);
         }
         let picture = live.picture.area();
         let actions = steps
@@ -296,10 +322,8 @@ impl ipc::Owner for Owner {
         let sent = live.input.send(actions).wait_unless(gone);
         sent.map_err(|e| e.to_string())?;
         let placed = steps.iter().any(|s| matches!(s, Step::MoveTo { .. }));
-        Ok(Acted {
-            picture: placed.then(|| region_of(picture)),
-            waited: self.finish_after(then, gone)?,
-        })
+        let picture = placed.then(|| region_of(picture));
+        self.acted(&live.input, picture, then, gone)
     }
 
     fn type_text(&self, text: &str, then: Option<Wait>, gone: Gone) -> Result<Acted, String> {
@@ -311,10 +335,7 @@ impl ipc::Owner for Owner {
             .transpose()?;
         let typed = input.send(strokes).wait_unless(gone);
         typed.map_err(|e| e.to_string())?;
-        Ok(Acted {
-            picture: None,
-            waited: self.finish_after(then, gone)?,
-        })
+        self.acted(&input, None, then, gone)
     }
 
     fn connect(&self) -> Result<(), String> {
@@ -577,6 +598,37 @@ mod tests {
             width,
             height,
         }
+    }
+
+    #[test]
+    fn a_target_that_does_not_see_the_keyboard_is_told_apart() {
+        let ready = |connected| {
+            input::State::Ready(input::Info {
+                version: 0x38,
+                connected,
+                num_lock: false,
+                caps_lock: false,
+                scroll_lock: false,
+            })
+        };
+        assert!(unseen(&ready(false)));
+        assert!(!unseen(&ready(true)));
+        // Not known.
+        assert!(!unseen(&input::State::Unavailable("no port".into())));
+        assert!(!unseen(&input::State::Disconnected));
+    }
+
+    #[test]
+    fn a_wait_that_failed_does_not_say_that_an_unseen_input_arrived() {
+        assert_eq!(
+            not_waited("no signal", false),
+            "the target has the input, but the wait failed: no signal"
+        );
+        assert_eq!(
+            not_waited("no signal", true),
+            "the wait failed: no signal; the target did not see the keyboard and mouse: \
+             check its USB cable, unless it was off, asleep or restarting"
+        );
     }
 
     #[test]

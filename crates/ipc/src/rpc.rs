@@ -409,6 +409,7 @@ mod tests {
             Ok(Acted {
                 picture: Some(PICTURE),
                 waited: then.map(|w| self.wait(w, gone)).transpose()?,
+                unseen: true,
             })
         }
 
@@ -417,6 +418,7 @@ mod tests {
                 "two\nlines" => Ok(Acted {
                     picture: None,
                     waited: then.map(|w| self.wait(w, gone)).transpose()?,
+                    unseen: false,
                 }),
                 other => Err(format!("cannot type {other}")),
             }
@@ -521,7 +523,9 @@ mod tests {
         ];
         let acted = c.input(steps.clone(), None).unwrap();
         assert_eq!((acted.picture, acted.waited), (Some(PICTURE), None));
-        assert_eq!(c.type_text("two\nlines", None).unwrap().waited, None);
+        assert!(acted.unseen);
+        let typed = c.type_text("two\nlines", None).unwrap();
+        assert_eq!((typed.waited, typed.unseen), (None, false));
         c.connect().unwrap();
         let failed = c.disconnect().unwrap_err();
         assert_eq!(failed.to_string(), "not connected");

@@ -166,6 +166,7 @@ mod tests {
             Ok(Acted {
                 picture: None,
                 waited: None,
+                unseen: false,
             })
         }
         fn connect(&self) -> Result<(), String> {

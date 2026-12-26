@@ -32,13 +32,18 @@ A command ends with 0 once the keyboard chip took the input or the screen is as
 asked, with 1 when the time of a `wait` or `--wait` is over, and with 2 on an error.
 `benchside help` has all options.
 
+If the target does not see the keyboard and mouse, as with its USB cable unplugged,
+`key`, `type` and `mouse` still send the input, because one that sleeps can wake from
+it. They end with the same codes, and the standard error tells so. The input that wakes a
+target may be lost.
+
 ## See what an input did
 
 The picture shows what an input did about 0.1 s after the command has ended, and a
 `screenshot` waits for that. Slower programs need more: `--wait 300ms` behind `key`, `type`
 or `mouse` ends the command once the picture has changed and then stayed the same for
 300 ms. That is longer than the delay and shorter than the blinking of a cursor. It
-ends with 1 if the target has the input and nothing changed within 3 s, or the picture
+ends with 1 if the input was sent and nothing changed within 3 s, or the picture
 did not come to rest within `--timeout`; the standard error then tells which, and where
 the picture still moves. The options of `wait` below go with it too.
 

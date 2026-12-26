@@ -174,6 +174,10 @@ pub struct Acted {
     pub picture: Option<Region>,
     /// How the wait after it ended, if there was one.
     pub waited: Option<Waited>,
+    /// The target did not see the keyboard and mouse when the input was sent, as far as
+    /// the owner knows. One that sleeps may still wake from it.
+    #[serde(default)]
+    pub unseen: bool,
 }
 
 /// A capture mode.

@@ -19,6 +19,7 @@ use ocr::{Script, Wanted};
 use serde_json::json;
 
 use crate::args::{Button, Command, Look, Mouse, Parts, Switch, Then, WaitFor};
+use crate::owner::UNSEEN;
 
 pub use keys::{Chord, names as key_names};
 
@@ -449,16 +450,25 @@ fn kept(look: &Look, crop: bool) -> Result<Keep, String> {
 }
 
 fn acted_on(acted: &Acted, then: &Then) -> Result<Done, String> {
-    match &acted.waited {
-        None => Ok(Done::Yes),
-        Some(waited) => ended(waited, then.look.save.as_deref(), told(waited)),
+    let told = told(acted);
+    if let Some(waited) = &acted.waited {
+        return ended(waited, then.look.save.as_deref(), told);
     }
+    if let Some(told) = told {
+        eprintln!("{told}");
+    }
+    Ok(Done::Yes)
 }
 
-/// Like [`why_not`], for a wait behind an input.
-fn told(waited: &Waited) -> Option<String> {
-    let why = why_not(waited, None)?;
-    Some(format!("{why}; the target has the input"))
+/// For the person or program that sent an input; nothing if there is nothing to add.
+fn told(acted: &Acted) -> Option<String> {
+    let why = acted.waited.as_ref().and_then(|w| why_not(w, None));
+    match (why, acted.unseen) {
+        (None, false) => None,
+        (None, true) => Some(UNSEEN.into()),
+        (Some(why), true) => Some(format!("{why}; {UNSEEN}")),
+        (Some(why), false) => Some(format!("{why}; the target has the input")),
+    }
 }
 
 /// What the picture is like if the time of this wait is over.
@@ -638,13 +648,13 @@ fn read_until(
     Ok(Done::Yes)
 }
 
-/// `file`: for the last picture. `why`: it was not met.
-fn ended(waited: &Waited, file: Option<&Path>, why: Option<String>) -> Result<Done, String> {
+/// `file`: for the last picture. `told`: for the person or program that asked.
+fn ended(waited: &Waited, file: Option<&Path>, told: Option<String>) -> Result<Done, String> {
     for part in &waited.changed {
         tell_beside(file.unwrap_or(Path::new("")), &numbers(part))?;
     }
-    if let Some(why) = why {
-        eprintln!("{why}");
+    if let Some(told) = told {
+        eprintln!("{told}");
     }
     match (file, &waited.last) {
         (Some(file), Some(last)) => save(file, &last.png)?,
@@ -998,14 +1008,35 @@ mod tests {
             (over(&[], &[]), "the time is over"),
         ] {
             assert_eq!(why_not(&waited, None).as_deref(), Some(why));
-            let behind_input = format!("{why}; the target has the input");
-            assert_eq!(told(&waited), Some(behind_input));
+            let expected = format!("{why}; the target has the input");
+            assert_eq!(told(&acted(Some(&waited), false)), Some(expected));
+            let expected = format!("{why}; {NOT_SEEN}");
+            assert_eq!(told(&acted(Some(&waited), true)), Some(expected));
         }
+    }
+
+    const NOT_SEEN: &str = "the target did not see the keyboard and mouse: check its USB cable, \
+                            unless it was off, asleep or restarting";
+
+    fn acted(waited: Option<&Waited>, unseen: bool) -> Acted {
+        Acted {
+            picture: None,
+            waited: waited.cloned(),
+            unseen,
+        }
+    }
+
+    #[test]
+    fn an_input_that_the_target_does_not_see_is_told_also_when_all_went_well() {
         let met = Waited {
             ended: Ended::Met,
             ..over(&[], &[])
         };
-        assert_eq!((why_not(&met, None), told(&met)), (None, None));
+        assert_eq!(why_not(&met, None), None);
+        for waited in [None, Some(&met)] {
+            assert_eq!(told(&acted(waited, false)), None);
+            assert_eq!(told(&acted(waited, true)).as_deref(), Some(NOT_SEEN));
+        }
     }
 
     #[test]
