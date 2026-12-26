@@ -548,6 +548,11 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_checks_the_version_of_the_program() {
+        assert_eq!(ipc::VERSION, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
     fn a_frame_from_before_an_input_is_not_taken_for_one_behind_it() {
         let (mut publisher, picture) = device::picture::channel(2, 2);
         publisher.publish(&mut vec![16; 8]);

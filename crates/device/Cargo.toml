@@ -1,6 +1,6 @@
 [package]
 name = "device"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 license.workspace = true
 description = "One NanoKVM-USB in use, without a UI: choosing and opening it, reconnecting, its newest picture, its sound and its input"

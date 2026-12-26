@@ -1,6 +1,6 @@
 [package]
 name = "ipc"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 license.workspace = true
 description = "Requests to the Benchside that owns a device: JSON-RPC 2.0, over a Unix socket or a named pipe"

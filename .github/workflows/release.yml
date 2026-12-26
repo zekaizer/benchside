@@ -36,7 +36,7 @@ jobs:
             version=v$(cargo metadata --no-deps --format-version 1 --locked \
               | jq -r '.packages[] | select(.name == "benchside") | .version')
             if [ "$TAG" != "$version" ]; then
-              echo "::error::tag $TAG is not $version, the version in crates/benchside/Cargo.toml"
+              echo "::error::tag $TAG is not $version, the version in Cargo.toml"
               exit 1
             fi
           else
