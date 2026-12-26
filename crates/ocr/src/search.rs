@@ -164,7 +164,6 @@ impl Wanted {
     /// to another, and the natural logarithm of it against that of what was read there.
     /// `in_words`: with a space only where the text has one, and digits only for digits.
     fn likely(&self, piece: &Piece, in_words: bool) -> Option<(Range<f32>, f32)> {
-        let least = UNLIKELY.ln();
         // For each letter of the text the best way to be in it at this step, and the best
         // to be in the gap behind it: how likely, and the step at which the text began.
         let never = (f32::NEG_INFINITY, 0);
@@ -175,9 +174,12 @@ impl Wanted {
         for (step, possible) in piece.steps.likely.iter().enumerate() {
             let of = |fits: &dyn Fn(Option<char>) -> bool| {
                 let fitting = possible.iter().filter(|(letter, _)| fits(*letter));
-                fitting.map(|(_, likely)| *likely).fold(least, f32::max)
+                fitting
+                    .map(|(_, likely)| *likely)
+                    .fold(f32::NEG_INFINITY, f32::max)
             };
-            let read = of(&|_| true);
+            // Finite, as nothing may be possible here.
+            let read = of(&|_| true).max(UNLIKELY.ln());
             let gap = of(&|letter| letter.is_none()) - read;
             let space = of(&|letter| letter.is_none_or(char::is_whitespace)) - read;
             // From the last to the first, as each needs what the one before it was.
@@ -532,6 +534,32 @@ mod tests {
         assert_eq!(found("저장(V)", &[unsure(&key)]), [], "too unlikely");
         assert_eq!(found("저장(X)", &[unsure(&key)]), [], "not possible");
         assert_eq!(found("저장", &[unsure(&key)]).len(), 1, "found once");
+    }
+
+    #[test]
+    fn a_letter_that_is_not_possible_is_not_there() {
+        // As at an icon: the model is sure of a letter that has no name here.
+        let icon = [unsure(&[&[('0', 0.0005), ('Q', 0.0004)][..]])];
+        assert_eq!(found("7", &icon), []);
+        assert_eq!(found("예", &icon), []);
+        assert_eq!(found("q", &icon).len(), 1, "possible");
+        let mut unnamed = unsure(&[&[('_', 1.0)][..], &[('b', 0.6), ('h', 0.4)]]);
+        unnamed.steps.likely[0].clear();
+        assert_eq!(found("7", &[unnamed.clone()]), [], "nothing is possible");
+        assert_eq!(found("h", &[unnamed]).len(), 1, "behind such a step");
+    }
+
+    #[test]
+    fn latin_letters_are_found_beside_korean_that_the_model_cannot_read() {
+        // It is surest that there is no letter at all.
+        let line = [
+            &[(' ', 0.8), ('_', 0.19)][..],
+            &[('_', 0.63), ('U', 0.3)],
+            &[('_', 0.61), ('S', 0.33)],
+            &[('_', 0.63), ('B', 0.29)],
+            &[(' ', 0.76), ('_', 0.23)],
+        ];
+        assert_eq!(found("USB", &[unsure(&line)]).len(), 1);
     }
 
     #[test]
