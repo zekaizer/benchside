@@ -128,9 +128,10 @@ pub enum Command {
     },
     /// Show how the device changes the picture, or set it
     ///
-    /// The device changes the picture before Benchside gets it: by default it
-    /// sharpens it. `--sharpness off --colour-processing off` gives the picture
-    /// nearest to what the target sends. The values stay until Benchside ends.
+    /// The device can change the picture before Benchside gets it, such as sharpen
+    /// it. Benchside starts with the picture nearest to what the target sends. A
+    /// value set here is kept for this device, also for the next start and for the
+    /// window; --reset undoes all of them.
     Picture {
         #[command(flatten)]
         change: Adjust,

@@ -43,8 +43,8 @@ pub trait Owner: Send + Sync {
     /// Capture in the mode nearest to `wanted`. Returns it once the stream
     /// runs in it.
     fn use_mode(&self, wanted: WantedMode) -> Result<Mode, String>;
-    /// Change the picture settings, for as long as the owner runs. An empty
-    /// change only asks. Returns what is set then.
+    /// Change the picture settings, which are kept for the next owner of this
+    /// device. An empty change only asks. Returns what is set then.
     fn picture(&self, change: PictureChange) -> Result<Picture, String>;
     /// Let the input of the person at the window through to the target, or
     /// not. Once it is off, nothing is down because of the window.

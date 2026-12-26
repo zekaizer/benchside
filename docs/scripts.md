@@ -22,7 +22,7 @@ sudo ./benchside serve &                       # macOS; elsewhere without sudo
 | `connect`, `disconnect` | Takes the keyboard chip, or leaves it to other programs |
 | `window-input on\|off` | Lets the person at the window control the target, or not |
 | `mode`, `mode 1920x1080@30` | Lists the capture modes, or changes to one |
-| `picture`, `picture --sharpness off` | Shows how the device changes the picture, or sets it |
+| `picture`, `picture --brightness 10` | Shows how the device changes the picture, or sets it |
 | `wait match\|differ FILE`, `wait change`, `wait stable TIME` | Waits for the screen |
 | `text`, `wait text TEXT` | Prints the text on the screen, or waits for one |
 | `ocr install`, `ocr remove` | Installs or deletes the models for that |
@@ -176,6 +176,8 @@ a wait reads again only the lines that changed.
 The device scales the target's screen to the size of the capture mode, also if
 that changes its proportions.
 
-The device sharpens the picture unless it is told not to:
-`benchside picture --sharpness off --colour-processing off` gives what the
-target sends as nearly as the device can.
+The device can also change the picture itself, such as sharpen it. Benchside starts
+with the picture nearest to what the target sends. What `benchside picture` sets is kept
+for this device, by its serial number: the next `serve` and the window have it too, and
+a PNG from before may no longer match. `benchside picture --reset` undoes all of it,
+also what was set in the window.
