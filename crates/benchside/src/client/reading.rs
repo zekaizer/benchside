@@ -242,6 +242,7 @@ pub fn until(
     let (mut pieces, mut old) = (Vec::new(), None::<Old>);
     let mut wait = first;
     let mut pictures = 0;
+    let mut is_last = false;
     let waited_for = |found: bool, pictures| Reading::Waited {
         found,
         ms: begun.elapsed().as_millis() as u64,
@@ -279,8 +280,7 @@ pub fn until(
                 }
             };
         }
-        let left = timeout.saturating_sub(begun.elapsed());
-        if !found.is_empty() || left.is_zero() {
+        if !found.is_empty() || is_last {
             tell(waited_for(!found.is_empty(), pictures));
             let nearest = match found[..] {
                 [] => wanted.nearest(&pieces),
@@ -293,6 +293,9 @@ pub fn until(
                 png: Some(last.png),
             });
         }
+        // Once more if the time is over: the picture can have changed while it was read.
+        let left = timeout.saturating_sub(begun.elapsed());
+        is_last = left.is_zero();
         wait.timeout_ms = left.as_millis() as u64;
         wait.condition = Condition::Differs {
             png: last.png,
@@ -612,6 +615,36 @@ mod tests {
         .unwrap();
         assert_eq!((seen.found.len(), asked), (0, 2));
         assert_eq!(seen.nearest, None, "0k is not like it");
+    }
+
+    #[test]
+    fn a_text_that_came_while_the_last_picture_was_read_is_found() {
+        let without = screen(&[(20, 40, 16)]);
+        let with = screen(&[(20, 40, 16), (20, 80, 10)]);
+        // The time is over once the first picture is read.
+        let wait = |text: &str, new, then: Waited| {
+            let mut given = vec![then, gives(&without, Ended::Met)];
+            let see = |_| Ok(given.pop().unwrap());
+            until(&Reads, &wanted(text), new, first(&[], 0), see, |_| ()).unwrap()
+        };
+        for new in [false, true] {
+            let seen = wait("login:", new, gives(&with, Ended::Met));
+            assert_eq!(seen.found.len(), 1, "new: {new}");
+            assert!(seen.png.as_ref() == Some(&with));
+        }
+        // If none came, what was read before counts.
+        let same = || gives(&without, Ended::Over { moved: vec![] });
+        let none = Waited {
+            last: None,
+            ..same()
+        };
+        for then in [same(), none] {
+            let seen = wait("0k?", false, then);
+            assert_eq!((seen.found, seen.nearest), (vec![], Some("0k".into())));
+            assert!(seen.png.as_ref() == Some(&without));
+        }
+        let seen = wait("0k", true, same());
+        assert_eq!((seen.found.len(), seen.before.len()), (0, 1));
     }
 
     /// What a wait for a new `login:` sees in these screens, one after the other.
