@@ -123,8 +123,7 @@ impl Owner {
     fn reference(&self, watch: &Watch, png: &[u8]) -> Result<Reference, String> {
         let reference = watch.reference(png)?;
         if let Ok(live) = self.live() {
-            let (width, height) = live.picture.size();
-            reference.check(width, height)?;
+            reference.check(live.picture.size(), live.picture.area())?;
         }
         Ok(reference)
     }

@@ -102,7 +102,8 @@ as the noise of a source never count.
 
 A whole picture is large for a program that pays for what it looks at, such as an
 agent. `screenshot --shrink 2` makes it two times smaller in both directions; for
-`mouse`, multiply a place in it by 2.
+`mouse`, multiply a place in it by 2. `wait match` and `wait differ` cannot compare with
+such a picture: take one without `--shrink` for them.
 
 `--save after.png` keeps the picture that ended the `wait`, or the last one when the
 time is over. A `screenshot` behind it could already show something else. It is all of
