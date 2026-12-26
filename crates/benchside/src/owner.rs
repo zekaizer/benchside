@@ -385,7 +385,8 @@ impl ipc::Owner for Owner {
         }
         let before = self.device.picture_settings();
         let new = changed(before, change);
-        if new != before {
+        // Also what is set already: the chip may have refused it.
+        if change != PictureChange::default() {
             let set = self.device.set_picture_settings(new).recv();
             set.map_err(|_| "the device is no longer in use")??;
         }
