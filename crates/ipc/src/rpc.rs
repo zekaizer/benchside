@@ -113,8 +113,8 @@ fn carry_out(request: Request, owner: &dyn Owner, gone: Gone) -> Result<Value, S
 
 #[derive(Debug)]
 pub enum Error {
-    /// The owner is another version, this one.
-    Version(String),
+    /// The owner with this process is another version, this one.
+    Version { process: u32, version: String },
     /// The owner with this process does not answer.
     Silent { process: u32 },
     /// The owner could not do it, and why.
@@ -126,9 +126,11 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Version(theirs) => write!(
+            Error::Version { process, version } => write!(
                 f,
-                "the running Benchside is version {theirs}, this one is {VERSION}"
+                "the running Benchside (process {process}) is version {version}, \
+                 this one is {VERSION}: use the program of that version, or end that one \
+                 and start this one"
             ),
             Error::Silent { process } => {
                 write!(f, "the Benchside with process {process} does not answer")
@@ -172,7 +174,10 @@ impl<S: Read + Write> Client<S> {
         let version = VERSION.to_string();
         client.about = client.request(Request::Hello { version })?;
         if client.about.version != VERSION {
-            return Err(Error::Version(client.about.version));
+            return Err(Error::Version {
+                process: client.about.pid,
+                version: client.about.version,
+            });
         }
         Ok(client)
     }
@@ -598,11 +603,16 @@ mod tests {
     }
 
     #[test]
-    fn another_version_is_refused() {
-        match client("9.9.9").map(|_| ()) {
-            Err(Error::Version(theirs)) => assert_eq!(theirs, "9.9.9"),
-            other => panic!("{other:?}"),
-        }
+    fn another_version_is_refused_and_named_with_its_process() {
+        let refused = client("9.9.9").map(|_| ()).unwrap_err();
+        assert!(matches!(refused, Error::Version { process: 7, .. }));
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "the running Benchside (process 7) is version 9.9.9, this one is {VERSION}: \
+                 use the program of that version, or end that one and start this one"
+            )
+        );
     }
 
     /// `(id, error code)` of the replies to `lines`.

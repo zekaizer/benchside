@@ -330,7 +330,9 @@ fn choose(
 /// In a list of owners.
 fn of_no_use(owner: &ipc::Error) -> String {
     match owner {
-        ipc::Error::Version(version) => format!("one of version {version}"),
+        ipc::Error::Version { process, version } => {
+            format!("process {process} (version {version})")
+        }
         ipc::Error::Silent { process } => format!("process {process} (does not answer)"),
         ipc::Error::Failed(_) | ipc::Error::Connection(_) => format!("one that failed ({owner})"),
     }
@@ -896,13 +898,16 @@ mod tests {
         let a = about(Some("1"));
         let others = [
             ipc::Error::Silent { process: 77 },
-            ipc::Error::Version("0.0.9".into()),
+            ipc::Error::Version {
+                process: 78,
+                version: "0.0.9".into(),
+            },
         ];
         assert_eq!(choose(&[&a], &others, Some("1")), Ok(0));
         assert_eq!(
             choose(&[&a], &others, None).unwrap_err(),
-            "several are running: 1 (USB 01-2), process 77 (does not answer), one of version \
-             0.0.9. Name one with --device."
+            "several are running: 1 (USB 01-2), process 77 (does not answer), process 78 \
+             (version 0.0.9). Name one with --device."
         );
         // Why the only one is of no use.
         for wanted in [None, Some("1")] {
