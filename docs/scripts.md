@@ -5,12 +5,34 @@ user, and so from any program of that user. It is the window, or `benchside serv
 where no window is wanted:
 
 ```sh
-sudo ./benchside serve &                       # macOS; elsewhere without sudo
-./benchside key ctrl+alt+del --wait 300ms --timeout 10s
+sudo ./benchside serve
+```
+
+The `sudo` is for macOS. Leave it running, and use another terminal for the commands.
+These open the Start menu of Windows and click a pixel of the screenshot:
+
+```sh
+./benchside key win --wait 300ms
 ./benchside screenshot now.png
-./benchside mouse click 832 540 --wait 300ms   # a pixel of the screenshot
+./benchside mouse click 832 540 --wait 300ms
 ./benchside type 'hello'
 ```
+
+A script for `sh` that starts `serve` itself has to wait until the device is in use. From
+then on `mode` ends with 0. `sudo -v` asks for the password first:
+
+```sh
+sudo -v
+sudo ./benchside serve &
+for i in $(seq 30); do ./benchside mode >/dev/null 2>&1 && break; sleep 1; done
+```
+
+If the device is still not in use after 30 tries, the next command fails and tells why.
+
+Ctrl+C ends `serve`. On macOS and Linux so does `kill` with the number of the process,
+which `./benchside devices` prints; what was started with `sudo` needs `sudo kill`. Both
+let go of every key and button first; `kill -9` does not, nor does ending the process in
+another way on Windows.
 
 | Command | Does |
 |---|---|
@@ -65,8 +87,8 @@ does not go off, that is an error, and nothing is typed.
 Text with a character that a US keyboard does not have is an error, and none of it is
 typed. What `key --hold` or `mouse press` holds stays down after the command, until
 `release` or until Benchside ends. A command that fails leaves nothing down that it
-pressed. If Benchside is killed, a key may stay down until it runs again, and a button
-until the next `mouse move`.
+pressed. If Benchside crashes or is ended with `kill -9`, a key may stay down until it
+runs again, and a button until the next `mouse move`.
 
 `benchside state` tells which lock keys are on at the target, as `input.caps_lock`,
 `input.num_lock` and `input.scroll_lock`; they count only while `input.target_connected`
