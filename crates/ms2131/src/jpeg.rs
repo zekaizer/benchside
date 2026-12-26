@@ -7,11 +7,12 @@ use std::thread::{self, JoinHandle};
 
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
+use zune_jpeg::zune_core::options::DecoderOptions;
 
 /// Pictures that came complete and still were not shown.
 #[derive(Default)]
 pub struct Losses {
-    /// Not a JPEG picture of the size of the mode.
+    /// Not a whole JPEG picture of the size of the mode.
     pub unreadable: AtomicU64,
     /// Came while another one was still waiting for the decoder.
     pub late: AtomicU64,
@@ -105,7 +106,9 @@ impl Decoder {
         height: usize,
         yuy2: &mut [u8],
     ) -> Result<(), String> {
-        let mut decoder = JpegDecoder::new(ZCursor::new(jpeg));
+        // Not strict, it fills up a picture that lost data on the way.
+        let options = DecoderOptions::default().set_strict_mode(true);
+        let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
         decoder.decode_headers().map_err(|e| e.to_string())?;
         let mut raw = decoder.raw_output();
         let layout = raw.layout().ok_or("no picture in it")?;
@@ -223,6 +226,19 @@ mod tests {
         let jpeg = QUARTERS[1].1;
         for jpeg in [&jpeg[..jpeg.len() * 3 / 4], &jpeg[..100], &[], &[0; 64]] {
             assert!(decode(jpeg, W, H).is_err(), "{} bytes", jpeg.len());
+        }
+    }
+
+    #[test]
+    fn a_picture_with_a_gap_is_refused() {
+        const GAP: usize = 16;
+        for (sampling, jpeg) in QUARTERS {
+            let header = jpeg.windows(2).position(|m| m == [0xFF, 0xDA]).unwrap();
+            // The rest is the scan and EOI.
+            for at in header + 14..=jpeg.len() - 2 - GAP {
+                let jpeg = [&jpeg[..at], &jpeg[at + GAP..]].concat();
+                assert!(decode(&jpeg, W, H).is_err(), "{sampling} without {at}");
+            }
         }
     }
 
