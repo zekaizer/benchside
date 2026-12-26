@@ -56,7 +56,7 @@ is `Benchside`.
 4. The mouse is locked to the target, and how to get it back: with the right Ctrl
    key, on a Mac also with the right Option key, which a MacBook has.
 5. The target sends no signal.
-6. Changing the driver of the device failed or needs a restart.
+6. Changing the driver of the device needs a restart.
 7. There is no sound.
 8. How to start moving the target's mouse, in relative mode.
 9. Caps Lock is on at the target.
@@ -64,7 +64,8 @@ is `Benchside`.
 
 For 6 seconds after Copy and Save it says instead how that went. After Save there
 is a button to show the file. A text from Send is told the same way: how far it is,
-with a button to stop it, and then how it went.
+with a button to stop it, and then how it went. So is why a change of the driver of
+the device failed.
 
 **Without a signal** the picture is black and says so: "No signal from the target",
 with what to do about it. Keys and clicks still go to the target, because one that
@@ -76,6 +77,8 @@ or in "Recovery". Anything that is not black ends the message at once.
 **Without a device in use** the middle of the window says what is missing: none is
 attached, it was unplugged, or why it cannot be used. If several are attached, it has
 a button for each. On Windows, a device that is not set up has the button "Set up".
+If the last change of the driver of this device failed, the reason is below until the
+device is in use. A restart of Windows that is still needed is said there too.
 
 **Menus** hold what is done in one or two clicks: Send, Mouse, Sound, View,
 More. Send has the combinations that the system of this computer may keep for

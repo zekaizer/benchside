@@ -408,12 +408,14 @@ impl App {
                             self.setup.offer(ui, &self.device);
                         }
                         ui.add_space(8.0);
-                        if let Some(note) = self.setup.note() {
-                            let (text, colour) = match note {
-                                Ok(text) => (text, p.muted),
-                                Err(why) => (why, p.error),
-                            };
-                            ui.label(RichText::new(text).color(colour));
+                        if let Some(unit) = unit(state) {
+                            let attached = self.device.attached();
+                            if let Some(why) = self.setup.failure(unit, &attached) {
+                                ui.label(RichText::new(why).color(p.error));
+                            }
+                            if let Some(rest) = self.setup.rest(unit, &attached) {
+                                ui.label(RichText::new(rest).color(p.muted));
+                            }
                         }
                     }
                     if let State::Choose(units) = state {

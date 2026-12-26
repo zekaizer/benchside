@@ -36,7 +36,8 @@ pub enum Status {
     Locked,
     /// The target sends none.
     NoSignal,
-    /// Of the last driver change: what is left to do, or why it failed.
+    /// What is left to do after a driver change, or why the last one failed. That
+    /// is told as [`Status::Shot`] is.
     Driver(Result<String, String>),
     /// Why nothing is heard.
     NoSound(String),
@@ -54,13 +55,13 @@ pub enum Status {
 
 impl Status {
     /// `open`: this window controls the target, not a script. `signal`: the
-    /// target sends one.
+    /// target sends one. `driver`: what is left to do after a change of it.
     pub fn new(
         input: input::State,
         open: bool,
         mouse: Mode,
         signal: bool,
-        driver: Option<Result<String, String>>,
+        driver: Option<String>,
         sound: Option<String>,
         stream: String,
     ) -> Status {
@@ -73,7 +74,7 @@ impl Status {
             (_, Mode::Relative { locked: true }) => Status::Locked,
             _ if !signal => Status::NoSignal,
             (_, mouse) => match (driver, sound) {
-                (Some(result), _) => Status::Driver(result),
+                (Some(rest), _) => Status::Driver(Ok(rest)),
                 (None, Some(why)) => Status::NoSound(why),
                 (None, None) if mouse != Mode::Absolute => Status::Unlocked,
                 (None, None) if caps_lock => Status::CapsLock,
@@ -339,10 +340,18 @@ impl App {
         let now = Instant::now();
         let text = self.typing.news(now).map(Status::Text);
         let shot = self.shots.news(now).map(Status::Shot);
+        #[cfg(windows)]
+        let driver = live.and_then(|(l, _)| {
+            let attached = self.device.attached();
+            self.setup.news(&l.unit, &attached, now)
+        });
+        #[cfg(not(windows))]
+        let driver = None;
+        let driver = driver.map(|why| Status::Driver(Err(why)));
         let asked = match text {
             // It has the button that stops it.
             Some(Status::Text(typing::News::Typing { .. })) => text,
-            _ => shot.or(text),
+            _ => shot.or(text).or(driver),
         };
         let live = live.map(|(l, status)| (l, asked.as_ref().unwrap_or(status)));
         let serial = serial(state);
@@ -391,7 +400,7 @@ impl App {
         let fps = self.diagnostics.fps();
         let fps = fps.map_or("-".into(), |f| format!("{f:.0}"));
         #[cfg(windows)]
-        let driver = self.setup.note();
+        let driver = self.setup.rest(&live.unit, &self.device.attached());
         #[cfg(not(windows))]
         let driver = None;
         Status::new(
@@ -719,15 +728,14 @@ mod tests {
         }
     }
 
-    /// Without a signal and sound, and with a driver change that failed.
+    /// Without a signal and sound, and with a driver change that needs a restart.
     fn troubled(input: input::State, open: bool, mouse: Mode) -> Status {
-        let driver = Some(Err("refused".into()));
         Status::new(
             input,
             open,
             mouse,
             false,
-            driver,
+            Some("Restart".into()),
             Some("muted".into()),
             "60".into(),
         )
@@ -795,13 +803,12 @@ mod tests {
 
     #[test]
     fn then_other_problems_then_hints_then_the_stream() {
-        let status = |mouse, driver: Option<Result<String, String>>, sound: Option<&str>| {
-            let sound = sound.map(String::from);
+        let status = |mouse, driver: Option<&str>, sound: Option<&str>| {
+            let [driver, sound] = [driver, sound].map(|s| s.map(String::from));
             Status::new(ready(true), true, mouse, true, driver, sound, "60".into())
         };
-        let restart = || Some(Ok("Restart".to_string()));
         assert_eq!(
-            status(UNLOCKED, restart(), Some("muted")),
+            status(UNLOCKED, Some("Restart"), Some("muted")),
             Status::Driver(Ok("Restart".into()))
         );
         assert_eq!(
