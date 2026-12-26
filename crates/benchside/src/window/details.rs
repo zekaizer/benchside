@@ -1,7 +1,8 @@
 //! The detailed diagnostics: every value and event, in a window of its own, and
 //! the report with the same content.
 
-use std::io::{self, BufWriter, Write};
+use std::fs::File;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -132,7 +133,6 @@ impl Details {
         let time = SystemTime::now().duration_since(UNIX_EPOCH);
         let seconds = time.map_or(0, |t| t.as_secs());
         let path = directory.join(format!("benchside-report-{seconds}.json"));
-        let mut file = BufWriter::new(files::create_new(&path)?);
         let report = serde_json::json!({
             "build": BUILD,
             "system": std::env::consts::OS,
@@ -140,8 +140,8 @@ impl Details {
             "history": &*self.history.lock().unwrap(),
             "events": self.events.events(),
         });
-        serde_json::to_writer(&mut file, &report)?;
-        file.flush()?;
+        let report = serde_json::to_vec(&report)?;
+        files::as_user(|| File::create_new(&path)?.write_all(&report))?;
         Ok(path)
     }
 
@@ -679,7 +679,7 @@ mod tests {
         std::fs::create_dir(&directory).unwrap();
         let path = details.save_in(&directory).unwrap();
         let report: serde_json::Value =
-            serde_json::from_reader(std::fs::File::open(&path).unwrap()).unwrap();
+            serde_json::from_reader(File::open(&path).unwrap()).unwrap();
         std::fs::remove_dir_all(&directory).unwrap();
         assert_eq!(report["build"], BUILD);
         let newest = &report["history"]["snapshots"][1][1];

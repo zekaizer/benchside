@@ -1,7 +1,7 @@
 //! What stays from one run to the next, in one JSON file of the user. Several
 //! processes share it, so each writes only what it changed.
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -112,7 +112,7 @@ impl Keeper {
         let now = path.as_deref().map_or_else(
             || json!({}),
             |path| {
-                read(path).unwrap_or_else(|error| {
+                files::as_user(|| read(path)).unwrap_or_else(|error| {
                     tracing::warn!(target: "app", path = %path.display(), %error, "cannot read the settings");
                     json!({})
                 })
@@ -174,7 +174,8 @@ fn save(kept: &Mutex<Kept>, path: &Path) -> io::Result<()> {
     if changes == json!({}) {
         return Ok(());
     }
-    let saved = read(path).and_then(|mut settings| {
+    let saved = files::as_user(|| {
+        let mut settings = read(path)?;
         merge(&mut settings, &changes);
         write(path, &settings)
     });
@@ -217,7 +218,7 @@ fn read(path: &Path) -> io::Result<Value> {
 /// Replaces the file at once, so that no reader sees half of it.
 fn write(path: &Path, settings: &Value) -> io::Result<()> {
     if let Some(directory) = path.parent() {
-        files::create_directory(directory)?;
+        fs::create_dir_all(directory)?;
     }
     let new = path.with_extension(format!("{}.new", std::process::id()));
     match fs::remove_file(&new) {
@@ -225,7 +226,7 @@ fn write(path: &Path, settings: &Value) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    let written = files::create_new(&new).and_then(|file| {
+    let written = File::create_new(&new).and_then(|file| {
         let mut file = BufWriter::new(file);
         serde_json::to_writer_pretty(&mut file, settings)?;
         writeln!(file)?;
