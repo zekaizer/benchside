@@ -71,6 +71,9 @@ pub struct Controls {
     /// Usages and buttons that are down on the target because of this window.
     keys: Vec<u8>,
     buttons: Vec<Button>,
+    /// Keys that are down but were not pressed for the target. It gets them when they
+    /// are pressed anew, not when the system repeats them.
+    aside: Vec<Key>,
     wheel: Wheel,
     /// The part of a motion below one step.
     rest: Vec2,
@@ -156,6 +159,7 @@ impl Controls {
             focus: Vec2::splat(0.5),
             keys: Vec::new(),
             buttons: Vec::new(),
+            aside: Vec::new(),
             wheel: Wheel::default(),
             rest: Vec2::ZERO,
             front: Front::default(),
@@ -283,6 +287,9 @@ impl Controls {
             // Nothing is the target's, and what was is already let go of.
             self.let_go(ctx);
             self.active = raw.focused;
+            for event in &raw.events[left..] {
+                self.set_aside(event, true);
+            }
             if self.target.is_some() && !self.front.typing && !self.front.open {
                 // They were meant for the target, not for the buttons of the window.
                 raw.events
@@ -297,6 +304,7 @@ impl Controls {
         for event in raw.events.split_off(left) {
             let typing = front.typing && !self.pressed;
             let outcome = self.event(&event, typing || front.open, covered);
+            self.set_aside(&event, outcome.keep);
             self.send(outcome.actions);
             if outcome.keep {
                 raw.events.extend(clipboard(ctx, &event));
@@ -307,6 +315,27 @@ impl Controls {
         self.front = front;
         if self.mode != before {
             lock(ctx, self.mode == Mode::Relative { locked: true });
+        }
+    }
+
+    /// Follow which keys are [`Controls::aside`]. `kept`: the target did not get `event`.
+    fn set_aside(&mut self, event: &Event, kept: bool) {
+        match event {
+            Event::WindowFocused(false) => self.aside.clear(),
+            Event::Key {
+                key,
+                physical_key,
+                pressed,
+                ..
+            } => {
+                let key = physical_key.unwrap_or(*key);
+                if !pressed {
+                    self.aside.retain(|k| *k != key);
+                } else if kept && !self.aside.contains(&key) {
+                    self.aside.push(key);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -419,11 +448,11 @@ impl Controls {
                 self.keys.remove(i);
                 Outcome::target([Action::Key { usage, down }])
             }
-            (Some(usage), None) if down && types => {
+            (Some(usage), None) if down && types && !self.aside.contains(&key) => {
                 self.keys.push(usage);
                 Outcome::target([Action::Key { usage, down }])
             }
-            // A repeat, or a key the target cannot get.
+            // A repeat, also of one that is aside, or a key the target cannot get.
             _ if down && types => Outcome::target([]),
             _ => Outcome::egui(),
         }
@@ -969,6 +998,70 @@ mod tests {
         menu.frame(root, vec![click(INSIDE, true)]);
         assert_eq!(menu.w.0.buttons, [Button::Left]);
         assert_eq!(menu.frame(root, vec![key(Key::A, true)]), 0);
+    }
+
+    #[test]
+    fn the_key_that_closed_a_menu_is_not_the_targets_while_it_is_held() {
+        let mut menu = WithMenu::new();
+        let root = ViewportId::ROOT;
+        menu.frame(root, vec![key(Key::Escape, true)]);
+        assert!(!menu.open);
+        // The system repeats it.
+        assert_eq!(menu.frame(root, vec![key(Key::Escape, true)]), 0);
+        assert!(menu.w.0.keys.is_empty());
+        menu.frame(root, vec![key(Key::Escape, false)]);
+        menu.frame(root, vec![key(Key::Escape, true)]);
+        assert_eq!(menu.w.0.keys, [0x29], "pressed anew");
+    }
+
+    #[test]
+    fn a_key_that_was_let_go_of_out_of_sight_is_the_targets_the_next_time() {
+        let root = ViewportId::ROOT;
+        let let_go: [fn(&mut WithMenu); 3] = [
+            |menu| {
+                menu.w.0.gate.close(None).unwrap();
+                menu.frame(ViewportId::ROOT, vec![key(Key::Escape, false)]);
+                menu.w.0.gate.open();
+            },
+            |menu| {
+                let target = menu.w.0.target.take();
+                menu.frame(ViewportId::ROOT, vec![key(Key::Escape, false)]);
+                menu.w.0.target = target;
+            },
+            |menu| {
+                let away = [false, true].map(Event::WindowFocused);
+                menu.frame(ViewportId::ROOT, away.to_vec());
+            },
+        ];
+        for (n, let_go) in let_go.iter().enumerate() {
+            let mut menu = WithMenu::new();
+            menu.frame(root, vec![key(Key::Escape, true)]);
+            let_go(&mut menu);
+            menu.frame(root, vec![key(Key::Escape, true)]);
+            assert_eq!(menu.w.0.keys, [0x29], "{n}");
+        }
+    }
+
+    #[test]
+    fn a_key_that_types_something_else_when_it_is_let_go_of_is_the_targets_later() {
+        let mut menu = WithMenu::new();
+        let root = ViewportId::ROOT;
+        // Shift is let go of first.
+        let one = |key, pressed| Event::Key {
+            key,
+            physical_key: Some(Key::Num1),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        menu.frame(root, vec![one(Key::Exclamationmark, true)]);
+        menu.frame(root, vec![one(Key::Num1, false)]);
+        for pressed in [true, false] {
+            menu.frame(root, vec![click(INSIDE, pressed)]);
+        }
+        assert!(!menu.open);
+        menu.frame(root, vec![one(Key::Exclamationmark, true)]);
+        assert_eq!(menu.w.0.keys, [0x1E]);
     }
 
     #[test]

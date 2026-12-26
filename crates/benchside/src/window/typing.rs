@@ -52,6 +52,8 @@ pub struct Typing {
     refused: Option<char>,
     work: Option<Work>,
     last: Option<(Instant, News)>,
+    /// All of the text was typed since the last frame.
+    done: bool,
     repaint: Notify,
 }
 
@@ -62,11 +64,17 @@ impl Typing {
             refused: None,
             work: None,
             last: None,
+            done: false,
             repaint,
         }
     }
 
+    /// To be called after [`Typing::news`]. Closes the menu that it is in once the text
+    /// was typed.
     pub fn show(&mut self, ui: &mut Ui, gate: &Gate, input: &Input) {
+        if self.done {
+            ui.close();
+        }
         let (label, about) = match self.work {
             None => ("Type", "Types on a US keyboard layout"),
             Some(_) => ("Stop", STOP),
@@ -76,6 +84,7 @@ impl Typing {
                 let button = button_width(ui, label) + ui.spacing().item_spacing.x;
                 let field = TextEdit::singleline(&mut self.text)
                     .hint_text("Text to type")
+                    .interactive(self.work.is_none())
                     .margin(Margin::symmetric(8, 4))
                     .align(Align2::LEFT_CENTER)
                     .desired_width(MENU_WIDTH - button);
@@ -136,6 +145,7 @@ impl Typing {
 
     /// While it types, and for a few seconds after it ended.
     pub fn news(&mut self, now: Instant) -> Option<News> {
+        self.done = false;
         if let Some(work) = &self.work {
             match work.end.try_recv() {
                 Err(TryRecvError::Empty) => {
@@ -145,6 +155,11 @@ impl Typing {
                     });
                 }
                 ended => {
+                    self.done = ended == Ok(News::Typed);
+                    if self.done {
+                        // It may be a password.
+                        self.text.clear();
+                    }
                     self.last = ended.ok().map(|news| (now, news));
                     self.work = None;
                 }
@@ -185,6 +200,81 @@ fn type_all(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use device::input::{Ch343, Chip};
+    use eframe::egui::{Context, Id, Popup, Pos2, RawInput};
+
+    /// The field for the text, in an open menu.
+    struct Menu {
+        ctx: Context,
+        typing: Typing,
+        gate: Gate,
+        input: Input,
+    }
+
+    impl Menu {
+        fn new() -> Menu {
+            let no_chip = || Err::<Chip<Ch343>, String>("none".into());
+            let (_, input) = device::input::start(no_chip, Default::default(), Arc::new(|| {}));
+            let menu = Menu {
+                ctx: Context::default(),
+                typing: Typing::new(Arc::new(|| {})),
+                gate: Gate::new(Arc::new(|| {})),
+                input,
+            };
+            menu.open();
+            menu
+        }
+
+        fn open(&self) {
+            Popup::open_id(&self.ctx, Id::unique("menu"));
+        }
+
+        /// As the bar does it. Returns whether the menu is open.
+        fn frame(&mut self) -> bool {
+            self.typing.news(Instant::now());
+            let mut open = false;
+            let mut output = self.ctx.run_ui(RawInput::default(), |ui| {
+                let id = Id::unique("menu");
+                Popup::new(id, ui.ctx().clone(), Pos2::ZERO, ui.layer_id())
+                    .open_memory(None)
+                    .show(|ui| self.typing.show(ui, &self.gate, &self.input));
+                open = Popup::is_any_open(ui.ctx());
+            });
+            output.textures_delta.clear();
+            open
+        }
+    }
+
+    #[test]
+    fn a_text_that_is_typed_to_its_end_is_gone_with_the_menu() {
+        let (typed, total) = (3, 7);
+        for (end, done) in [
+            (Some(News::Typed), true),
+            (Some(News::Stopped { typed, total }), false),
+            (Some(News::Failed("refused".into())), false),
+            // The thread panicked.
+            (None, false),
+        ] {
+            let mut menu = Menu::new();
+            let (ended, on_end) = mpsc::channel();
+            menu.typing.text = "hunter2".into();
+            menu.typing.work = Some(Work {
+                total,
+                progress: Default::default(),
+                end: on_end,
+            });
+            assert!(menu.frame(), "there is a button to stop it");
+            assert_eq!(menu.typing.text, "hunter2");
+            if let Some(end) = end.clone() {
+                ended.send(end).unwrap();
+            }
+            drop(ended);
+            assert_eq!(menu.frame(), !done, "{end:?}");
+            assert_eq!(menu.typing.text.is_empty(), done, "{end:?}");
+            menu.open();
+            assert!(menu.frame() && menu.frame(), "it can be opened again");
+        }
+    }
 
     #[test]
     fn a_text_is_typed_to_its_end() {

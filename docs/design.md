@@ -85,8 +85,10 @@ device is in use. A restart of Windows that is still needed is said there too.
 More. Send has the combinations that the system of this computer may keep for
 itself, the three lock keys, and a field for text. A lock key is marked while it is on
 at the target, and the menu stays open behind it to show that. While one is open, the target gets no mouse and no keys, so that the click
-that closes it does nothing there. It closes by itself after a combination of keys
-and after another way for the mouse to move, because the target is used next. The sound is off until it is turned on in its
+that closes it does nothing there. It closes by itself after a combination of keys,
+after a text was typed to its end and after another way for the mouse to move, because
+the target is used next. The field for text is empty then: it may have had a password. A
+key that is still down from before is not the target's until it is pressed anew. The sound is off until it is turned on in its
 menu, and is not received before that. More has the
 other devices that are attached, if there are any: a click closes the one in use
 and opens that one. They are listed when the menu is opened. On Windows More also gives the device back to
