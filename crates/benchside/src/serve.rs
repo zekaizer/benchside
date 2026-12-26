@@ -2,13 +2,13 @@
 
 use std::sync::{Arc, mpsc};
 
-#[cfg(unix)]
-use ctrlc::set_handler as on_stop;
 use device::{Device, State, Wanted};
 
 #[cfg(windows)]
 use crate::console::on_stop;
 use crate::owner::Owner;
+#[cfg(unix)]
+use crate::process::on_stop;
 use crate::settings::Keeper;
 use crate::values::Values;
 

@@ -33,8 +33,6 @@ mod view;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
-use ctrlc::set_handler as on_stop;
 use device::bars::Area;
 use device::{Device, Handle, Live, NOT_ADJUSTABLE, Notify, State, Unit, Wanted};
 use diag::events::{Log, Sink};
@@ -67,6 +65,8 @@ use crate::console::on_stop;
 use crate::files;
 use crate::gate::Gate;
 use crate::owner::Owner;
+#[cfg(unix)]
+use crate::process::on_stop;
 use crate::settings::{Keeper, Scope, Settings};
 use crate::values::Values;
 
