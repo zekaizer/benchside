@@ -92,6 +92,8 @@ pub struct About {
     pub pid: u32,
     /// The device in use, if there is one.
     pub device: Option<DeviceName>,
+    /// The device that it wants to use, while it has none in use.
+    pub wanted: Option<WantedDevice>,
     /// In words.
     pub state: String,
 }
@@ -101,6 +103,14 @@ pub struct DeviceName {
     pub serial: Option<String>,
     /// USB bus and ports.
     pub place: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WantedDevice {
+    pub serial: Option<String>,
+    /// USB bus and ports, if it is certain that it is the one there: two can have one
+    /// serial number.
+    pub place: Option<String>,
 }
 
 /// Pixels, from the top left corner of what it is a part of.

@@ -152,6 +152,7 @@ mod tests {
                 version: VERSION.into(),
                 pid: self.0,
                 device: None,
+                wanted: None,
                 state: String::new(),
             }
         }

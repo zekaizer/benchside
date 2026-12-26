@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use ipc::local::Stream;
 use ipc::{
     About, Acted, Client, Condition, Ended, Keep, Mode, Modes, Picture, Reading, Region, Sharpness,
-    Step, Wait, Waited, WantedMode, Watched,
+    Step, Wait, Waited, WantedDevice, WantedMode, Watched,
 };
 use ocr::{Script, Wanted};
 use serde_json::json;
@@ -238,7 +238,7 @@ fn settings(picture: &Picture) -> String {
 }
 
 /// The running owners of this version, and what is wrong with the others. Only
-/// as far as the one of the `wanted` device, if that answers.
+/// as far as the one that has the `wanted` device, if that answers.
 fn owners(wanted: Option<&str>) -> Result<(Vec<Client<Stream>>, Vec<ipc::Error>), String> {
     let answers = ipc::local::owners().map_err(|e| format!("cannot look for Benchside: {e}"))?;
     let (mut clients, mut errors) = (Vec::new(), Vec::new());
@@ -266,14 +266,36 @@ fn find(wanted: Option<&str>) -> Result<Client<Stream>, String> {
 }
 
 /// Which of the `running` owners to use. Never one of several by itself, also
-/// if the `others` cannot be used.
+/// if the `others` cannot be used. One that wants the device that another has
+/// does not count: they are for the same target.
 fn choose(
     running: &[&About],
     others: &[ipc::Error],
     wanted: Option<&str>,
 ) -> Result<usize, String> {
-    let fits = |a: &About| wanted.is_none() || serial(a) == wanted;
-    let found: Vec<usize> = (0..running.len()).filter(|&i| fits(running[i])).collect();
+    // At the same place too, as two can have one serial number.
+    let has = |owner: &About, wanted: &WantedDevice| match &owner.device {
+        Some(d) => d.serial == wanted.serial && Some(&d.place) == wanted.place.as_ref(),
+        None => false,
+    };
+    let taken = |a: &About| match &a.wanted {
+        Some(wanted) => running.iter().any(|o| has(o, wanted)),
+        None => false,
+    };
+    let those = |fit: &dyn Fn(&About) -> bool| -> Vec<usize> {
+        (0..running.len()).filter(|&i| fit(running[i])).collect()
+    };
+    let found = match wanted {
+        None => those(&|a| !taken(a)),
+        Some(_) => {
+            let having = those(&|a| serial(a) == wanted);
+            // One of the `others` may have it.
+            match having.is_empty() && others.is_empty() {
+                true => those(&|a| wants(a) == wanted),
+                false => having,
+            }
+        }
+    };
     match (&found[..], others, wanted) {
         ([one], [], _) | ([one], _, Some(_)) => Ok(*one),
         ([], [first, ..], _) => Err(first.to_string()),
@@ -281,7 +303,15 @@ fn choose(
         ([], [], None) => {
             Err("Benchside is not running: open it, or start `benchside serve`".into())
         }
-        (several, others, _) => {
+        (several, _, Some(serial)) => {
+            let processes = several.iter().map(|&i| running[i].pid);
+            let processes: Vec<String> = processes.map(|p| format!("process {p}")).collect();
+            let processes = processes.join(", ");
+            Err(format!(
+                "several are running for {serial}: {processes}. Close all but one."
+            ))
+        }
+        (several, others, None) => {
             let names = several.iter().map(|&i| name(running[i]));
             let names: Vec<String> = names.chain(others.iter().map(of_no_use)).collect();
             let names = names.join(", ");
@@ -303,6 +333,10 @@ fn of_no_use(owner: &ipc::Error) -> String {
 
 fn serial(owner: &About) -> Option<&str> {
     owner.device.as_ref()?.serial.as_deref()
+}
+
+fn wants(owner: &About) -> Option<&str> {
+    owner.wanted.as_ref()?.serial.as_deref()
 }
 
 /// Its device in words.
@@ -735,7 +769,19 @@ mod tests {
                 serial: Some(s.into()),
                 place: "01-2".into(),
             }),
+            wanted: None,
             state: String::new(),
+        }
+    }
+
+    /// Has no device in use, and wants the one at the place of [`about`].
+    fn wanting(serial: &str) -> About {
+        About {
+            wanted: Some(WantedDevice {
+                serial: Some(serial.into()),
+                place: Some("01-2".into()),
+            }),
+            ..about(None)
         }
     }
 
@@ -749,6 +795,58 @@ mod tests {
         assert!(several.contains("--device"));
         assert!(choose(&[&a], &[], Some("3")).is_err());
         assert!(choose(&[], &[], None).is_err());
+    }
+
+    #[test]
+    fn an_owner_that_only_wants_the_device_of_another_does_not_count() {
+        let (a, b, unknown) = (about(Some("1")), about(Some("2")), about(None));
+        let (wants_a, wants_b) = (wanting("1"), wanting("2"));
+        let (mut twin, mut moved) = (wanting("1"), wanting("1"));
+        twin.wanted.as_mut().unwrap().place = Some("01-3".into());
+        moved.wanted.as_mut().unwrap().place = None;
+        let hangs = [ipc::Error::Silent { process: 77 }];
+        assert_eq!(choose(&[&wants_a, &a], &[], None), Ok(1));
+        assert_eq!(choose(&[&wants_a, &a, &wants_a], &[], None), Ok(1));
+        // Each of these may be for another target.
+        for (running, others) in [
+            (&[&a, &wants_b][..], &[][..]),
+            (&[&a, &twin], &[]),
+            (&[&a, &moved], &[]),
+            (&[&a, &unknown], &[]),
+            (&[&wants_a, &wants_b], &[]),
+            (&[&a, &b, &wants_a], &[]),
+            (&[&a, &wants_a], &hangs),
+        ] {
+            let several = choose(running, others, None).unwrap_err();
+            assert!(several.contains("--device"), "{several}");
+        }
+    }
+
+    #[test]
+    fn a_named_device_is_found_at_the_owner_that_has_or_wants_it() {
+        let (a, unknown) = (about(Some("1")), about(None));
+        let (wants_a, wants_b) = (wanting("1"), wanting("2"));
+        let hangs = [ipc::Error::Silent { process: 77 }];
+        assert_eq!(choose(&[&wants_a, &a], &[], Some("1")), Ok(1));
+        assert_eq!(choose(&[&wants_a, &a], &hangs, Some("1")), Ok(1));
+        // It has just moved, and only one of them knows.
+        let mut late = wanting("1");
+        late.wanted.as_mut().unwrap().place = Some("01-3".into());
+        assert_eq!(choose(&[&late, &a], &[], Some("1")), Ok(1));
+        assert_eq!(choose(&[&a, &wants_b, &unknown], &[], Some("2")), Ok(1));
+        assert_eq!(
+            choose(&[&unknown, &wants_b], &[], Some("1")).unwrap_err(),
+            "no running Benchside uses 1"
+        );
+        // That one may have it.
+        let why = choose(&[&wants_a], &hangs, Some("1")).unwrap_err();
+        assert_eq!(why, "the Benchside with process 77 does not answer");
+        let mut second = wanting("1");
+        second.pid = 2;
+        assert_eq!(
+            choose(&[&wants_a, &second], &[], Some("1")).unwrap_err(),
+            "several are running for 1: process 1, process 2. Close all but one."
+        );
     }
 
     #[test]

@@ -164,6 +164,7 @@ impl<S: Read + Write> Client<S> {
                 version: String::new(),
                 pid: 0,
                 device: None,
+                wanted: None,
                 state: String::new(),
             },
             sent: 0,
@@ -381,6 +382,7 @@ mod tests {
                     serial: Some("1".into()),
                     place: "01-2".into(),
                 }),
+                wanted: None,
                 state: "ready".into(),
             }
         }
