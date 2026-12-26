@@ -79,7 +79,9 @@ unsafe impl Send for IsoIn {}
 
 extern "C" fn completed(refcon: *mut c_void, result: IOReturn, _arg0: *mut c_void) {
     let t = unsafe { &*(refcon as *const Transfer) };
-    *t.done.lock().unwrap() = Some(result);
+    let mut done = t.done.lock().unwrap();
+    *done = Some(result);
+    // Under the lock: once it is released, a drop may free the transfer.
     t.cv.notify_all();
 }
 
