@@ -113,7 +113,11 @@ impl Wanted {
                     && !read.iter().any(|f| f.area.touches(&piece.area))
                     && let Some(place) = self.likely_in(piece)
                 {
-                    found.push(piece.between(place, &line));
+                    let likely = piece.between(place, &line);
+                    // Where no letter was read is an icon or an edge, not a text.
+                    if !likely.text.is_empty() {
+                        found.push(likely);
+                    }
                 }
             }
             found.extend(read);
@@ -554,23 +558,24 @@ mod tests {
     }
 
     #[test]
-    fn latin_letters_are_found_beside_korean_that_the_model_cannot_read() {
-        // It is surest that there is no letter at all.
-        let line = [
-            &[(' ', 0.8), ('_', 0.19)][..],
-            &[('_', 0.63), ('U', 0.3)],
-            &[('_', 0.61), ('S', 0.33)],
-            &[('_', 0.63), ('B', 0.29)],
-            &[(' ', 0.76), ('_', 0.23)],
-        ];
-        assert_eq!(found("USB", &[unsure(&line)]).len(), 1);
-    }
-
-    #[test]
     fn korean_is_likely_only_where_korean_was_read() {
         let zero = &[('0', 0.9), ('이', 0.1)][..];
         assert_eq!(found("이", &[unsure(&[zero])]), []);
         assert_eq!(found("이", &[unsure(&[zero, &[('름', 1.0)]])]).len(), 1);
+    }
+
+    #[test]
+    fn a_text_is_not_where_no_letter_was_read() {
+        let steps = [
+            &[('_', 0.5), ('예', 0.01)][..],
+            &[('_', 1.0)],
+            &[('소', 1.0)],
+            &[('리', 1.0)],
+        ];
+        assert_eq!(found("예", &[unsure(&steps)]), []);
+        assert_eq!(found("예소리", &[unsure(&steps)]).len(), 1, "a part of it");
+        let space = [&[('a', 1.0)][..], &[(' ', 0.5), ('7', 0.01)]];
+        assert_eq!(found("7", &[unsure(&space)]), []);
     }
 
     #[test]
