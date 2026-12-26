@@ -23,20 +23,25 @@ pub struct Image {
 impl Image {
     /// `area` of a packed YUY2 frame that is `frame_width` pixels wide.
     pub fn cut(frame: &[u8], frame_width: u32, area: Area) -> Image {
-        let columns = area.x as usize..(area.x + area.width) as usize;
+        // Two pixels share their chroma: Y0 U Y1 V.
+        let pairs = (area.x / 2) as usize..(area.x + area.width).div_ceil(2) as usize;
+        let first = (area.x % 2) as usize * 3;
+        let columns = first..first + area.width as usize * 3;
+        let mut row = vec![0; pairs.len() * 6];
+        let mut pixels = Vec::with_capacity(columns.len() * area.height as usize);
         let rows = frame.chunks_exact(frame_width as usize * 2);
-        let rows = rows.skip(area.y as usize).take(area.height as usize);
-        let pixels = rows.flat_map(|row| {
-            columns.clone().flat_map(move |x| {
-                // Two pixels share their chroma: Y0 U Y1 V.
-                let pair = x / 2 * 4;
-                rgb(row[x * 2], row[pair + 1], row[pair + 3])
-            })
-        });
+        for from in rows.skip(area.y as usize).take(area.height as usize) {
+            let from = &from.as_chunks::<4>().0[pairs.clone()];
+            for (to, &[left, cb, right, cr]) in row.as_chunks_mut::<6>().0.iter_mut().zip(from) {
+                let ([a, b, c], [d, e, f]) = (rgb(left, cb, cr), rgb(right, cb, cr));
+                *to = [a, b, c, d, e, f];
+            }
+            pixels.extend_from_slice(&row[columns.clone()]);
+        }
         Image {
             width: area.width,
             height: area.height,
-            rgb: pixels.collect(),
+            rgb: pixels,
         }
     }
 
@@ -278,6 +283,30 @@ pub mod tests {
             .zip(&expected.rgb)
             .map(|(a, b)| a.abs_diff(*b));
         assert!(far.max().unwrap() <= 1, "{:?}", cut.rgb);
+    }
+
+    #[test]
+    fn every_region_has_the_pixels_of_the_frame() {
+        let (width, height) = (8, 3);
+        let frame: Vec<u8> = (0..width * height * 2).map(|i| (i * 73) as u8).collect();
+        let pixel = |x: u32, y: u32| {
+            let at = |i: u32| frame[(y * width * 2 + i) as usize];
+            rgb(at(x * 2), at(x / 2 * 4 + 1), at(x / 2 * 4 + 3))
+        };
+        for (x, y) in (0..height).flat_map(|y| (0..width).map(move |x| (x, y))) {
+            for (w, h) in (0..=height - y).flat_map(|h| (0..=width - x).map(move |w| (w, h))) {
+                let area = Area {
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                };
+                let cut = Image::cut(&frame, width, area);
+                let rows = (y..y + h).flat_map(|y| (x..x + w).flat_map(move |x| pixel(x, y)));
+                assert_eq!(cut.size(), (w, h));
+                assert_eq!(cut.rgb, rows.collect::<Vec<u8>>(), "{area:?}");
+            }
+        }
     }
 
     #[test]

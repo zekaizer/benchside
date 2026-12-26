@@ -368,20 +368,33 @@ impl diag::Sample for Picture {
 
 /// Whether any sample of `a` and `b` differs by more than [`TOLERANCE`].
 fn differs(a: &[u8], b: &[u8]) -> bool {
-    // Blocks keep the inner loop free of branches, so it vectorizes.
+    // Blocks keep the inner loop free of branches, so it vectorizes. In bytes only -
+    // `abs_diff` is compiled to 32 bits for each.
     let (blocks_a, rest_a) = a.as_chunks::<64>();
     let (blocks_b, rest_b) = b.as_chunks::<64>();
-    let over = |x: &u8, y: &u8| x.abs_diff(*y) > TOLERANCE;
-    blocks_a
-        .iter()
-        .zip(blocks_b)
-        .any(|(x, y)| x.iter().zip(y).fold(false, |o, (x, y)| o | over(x, y)))
-        || rest_a.iter().zip(rest_b).any(|(x, y)| over(x, y))
+    let apart = |(x, y): (&u8, &u8)| x.saturating_sub(*y).max(y.saturating_sub(*x));
+    let most = |x: &[u8], y: &[u8]| x.iter().zip(y).map(apart).fold(0, u8::max);
+    let mut blocks = blocks_a.iter().zip(blocks_b);
+    blocks.any(|(x, y)| most(x, y) > TOLERANCE) || most(rest_a, rest_b) > TOLERANCE
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sample_differs_from_the_tolerance_on() {
+        let far = |x: u8, y: u8| x.abs_diff(y) > TOLERANCE;
+        for (x, y) in (0..=255).flat_map(|x| (0..=255).map(move |y| (x, y))) {
+            // In a block, and behind the last one.
+            for (len, at) in [(64, 0), (64, 63), (70, 64), (70, 69)] {
+                let old = vec![x; len];
+                let mut new = old.clone();
+                new[at] = y;
+                assert_eq!(differs(&old, &new), far(x, y), "{x} and {y} at {at}");
+            }
+        }
+    }
 
     const W: u32 = 8;
     const H: u32 = 40; // three bands, the last one short

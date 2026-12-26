@@ -74,7 +74,7 @@ mod tests {
     use std::path::PathBuf;
     use std::process::Output;
 
-    use super::super::gpu::tests as gpu;
+    use super::super::gpu::{RGB, Renderer, tests as gpu};
     use super::*;
 
     const PLACE: &str = "BENCHSIDE_TEST_LOST";
@@ -100,8 +100,9 @@ mod tests {
         }
         let soon = place.join("soon").exists();
         let started = Instant::now() - if soon { Duration::ZERO } else { SOON };
-        let (device, _) = gpu::device();
-        let session = Arc::new(Mutex::new(Some(Session(place))));
+        let (device, queue) = gpu::device();
+        let (_, mut uploader) = Renderer::new(&device, RGB, (16, 8));
+        let session = Arc::new(Mutex::new(Some(Session(place.clone()))));
         watch(&device, started, session);
         thread::scope(|s| {
             s.spawn(|| {
@@ -109,6 +110,13 @@ mod tests {
                 device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             });
             thread::sleep(Duration::from_millis(100));
+            // The video goes on until it is closed.
+            for _ in 0..4 {
+                if let Some(written) = uploader.write(&[128; 16 * 8 * 2], 0, 8) {
+                    uploader.submit(&queue, written);
+                }
+            }
+            fs::write(place.join("uploaded"), "").unwrap();
             panic!("as egui does, while the session is closed");
         });
     }
@@ -146,6 +154,7 @@ mod tests {
     fn the_program_closes_what_is_open_and_starts_again() {
         let place = Place::new("again");
         let ran = lose(&place);
+        assert!(place.0.join("uploaded").exists(), "{ran:?}");
         assert!(place.0.join("closed").exists(), "{ran:?}");
         assert!(place.0.join("again").exists(), "{ran:?}");
         assert!(ran.status.success(), "{ran:?}");
