@@ -1,14 +1,11 @@
-//! YUY2 frames on the GPU: converted to RGB once per new frame, then scaled
-//! into the window on every paint.
+//! YUY2 frames on the GPU: converted to RGB when they go up, then scaled into
+//! the window on every paint.
 
 use device::bars::Area;
 use eframe::egui_wgpu::wgpu;
 
-/// The GPU side of one stream.
+/// Shows the picture of one stream.
 pub struct Renderer {
-    yuy2: wgpu::Texture,
-    rgb: wgpu::TextureView,
-    convert: Step,
     scale: Step,
     params: wgpu::Buffer,
 }
@@ -19,9 +16,13 @@ struct Step {
     bindings: wgpu::BindGroup,
 }
 
-/// Writes rows of packed YUY2 frames into a [`Renderer`]'s texture, from any
-/// thread.
-pub struct Uploader(wgpu::Texture);
+/// Takes the packed YUY2 frames that a [`Renderer`] shows, from any thread.
+pub struct Uploader {
+    device: wgpu::Device,
+    yuy2: wgpu::Texture,
+    rgb: wgpu::TextureView,
+    convert: Step,
+}
 
 /// As in `scale.wgsl`: left and top, width and height of what shows, the first
 /// and the last pixel to use, the scale across and down, whether to repeat
@@ -36,7 +37,7 @@ impl Renderer {
         device: &wgpu::Device,
         target: wgpu::TextureFormat,
         (width, height): (u32, u32),
-    ) -> Renderer {
+    ) -> (Renderer, Uploader) {
         use wgpu::TextureUsages as Usage;
         let texture = |label, width, format, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
@@ -95,35 +96,13 @@ impl Renderer {
                 wgpu::BindingResource::Sampler(&linear),
             ],
         );
-        Renderer {
+        let uploader = Uploader {
+            device: device.clone(),
             yuy2,
             rgb,
             convert,
-            scale,
-            params,
-        }
-    }
-
-    pub fn uploader(&self) -> Uploader {
-        Uploader(self.yuy2.clone())
-    }
-
-    /// Convert the uploaded frame to RGB.
-    pub fn convert(&self, encoder: &mut wgpu::CommandEncoder) {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("convert"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.rgb,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        self.convert.draw(&mut pass);
+        };
+        (Renderer { scale, params }, uploader)
     }
 
     /// What [`Renderer::draw`] shows: `visible` in pixels of the frame (left,
@@ -164,17 +143,16 @@ impl Renderer {
 
 impl Uploader {
     pub fn height(&self) -> u32 {
-        self.0.height()
+        self.yuy2.height()
     }
 
-    /// Write rows `first..first + rows` of `frame` in one go, so a submit
-    /// sees all of them or none.
-    pub fn upload(&self, queue: &wgpu::Queue, frame: &[u8], first: u32, rows: u32) {
-        let row = self.0.width() * 4;
+    /// Rows `first..first + rows` of `frame`, for the next [`Uploader::submit`].
+    pub fn write(&self, queue: &wgpu::Queue, frame: &[u8], first: u32, rows: u32) {
+        let row = self.yuy2.width() * 4;
         let bytes = (first * row) as usize..((first + rows) * row) as usize;
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.0,
+                texture: &self.yuy2,
                 mip_level: 0,
                 origin: wgpu::Origin3d {
                     x: 0,
@@ -190,11 +168,34 @@ impl Uploader {
                 rows_per_image: None,
             },
             wgpu::Extent3d {
-                width: self.0.width(),
+                width: self.yuy2.width(),
                 height: rows,
                 depth_or_array_layers: 1,
             },
         );
+    }
+
+    /// Every later submit shows what was written, an earlier one nothing of it.
+    /// Runs callbacks of the device, also the one that closes the session when it
+    /// is lost: hold nothing that the session waits for.
+    pub fn submit(&self, queue: &wgpu::Queue) {
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("convert"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.rgb,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        self.convert.draw(&mut pass);
+        drop(pass);
+        queue.submit([encoder.finish()]);
     }
 }
 
@@ -289,11 +290,11 @@ pub mod tests {
         out: (u32, u32),
     ) -> Vec<[u8; 4]> {
         let (device, queue) = device();
-        let r = Renderer::new(&device, RGB, size);
-        r.uploader().upload(&queue, frame, 0, size.1);
+        let (r, uploader) = Renderer::new(&device, RGB, size);
+        uploader.write(&queue, frame, 0, size.1);
+        uploader.submit(&queue);
         r.show(&queue, area, visible, [out.0 as f32, out.1 as f32], repeat);
-        let mut encoder = device.create_command_encoder(&Default::default());
-        r.convert(&mut encoder);
+        let encoder = device.create_command_encoder(&Default::default());
         read(&device, &queue, encoder, out, |pass| r.draw(pass))
     }
 
