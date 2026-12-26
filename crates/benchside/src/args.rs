@@ -463,6 +463,8 @@ pub struct Crop {
 #[derive(Debug, Args)]
 pub struct Look {
     /// The longest time to wait, such as `500ms`, `10s` or `2m`
+    ///
+    /// A time that the picture has to stay the same for has to be shorter.
     #[arg(long, global = true, value_name = "TIME", default_value = "30s", value_parser = duration)]
     pub timeout: Duration,
     /// Save the picture that ended the wait as a PNG, or the last one when the

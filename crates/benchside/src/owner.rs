@@ -59,13 +59,6 @@ impl Owner {
     fn prepare(&self, wait: &Wait, from: Option<Instant>) -> Result<Prepared, String> {
         let timeout = Duration::from_millis(wait.timeout_ms);
         let watch = Watch::new(wait)?;
-        if let Condition::Stable(ms)
-        | Condition::Settled { still_ms: ms, .. }
-        | Condition::Differs { still_ms: ms, .. } = wait.condition
-            && ms > wait.timeout_ms
-        {
-            return Err("the time to be stable for is longer than the time limit".into());
-        }
         // The target can change its mode while the one who waits reads the picture.
         let goes_on = matches!(wait.condition, Condition::Differs { whole: true, .. });
         if !goes_on

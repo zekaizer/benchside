@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use device::bars::{Area, can_be};
-use ipc::{Ended, Gone, Region, Wait};
+use ipc::{Condition, Ended, Gone, Region, Wait};
 
 use crate::owner::{Frame, LOOK_EVERY, part};
 use crate::screen::{Image, around};
@@ -44,6 +44,15 @@ pub struct Reference {
 
 impl Watch {
     pub fn new(wait: &Wait) -> Result<Watch, String> {
+        // Not as long either: the time limit begins before the first picture is there.
+        if let Condition::Stable(ms)
+        | Condition::Settled { still_ms: ms, .. }
+        | Condition::Differs { still_ms: ms, .. } = wait.condition
+            && ms > 0
+            && ms >= wait.timeout_ms
+        {
+            return Err("the time to be stable for has to be shorter than --timeout".into());
+        }
         let everywhere = || Part {
             region: None,
             tolerance: wait.tolerance,
@@ -440,7 +449,7 @@ pub fn until(
 mod tests {
     use super::*;
     use crate::screen::tests::plain;
-    use ipc::{Condition, Keep, Watched};
+    use ipc::{Keep, Watched};
 
     const SHORT: Duration = Duration::from_millis(200);
     const LONG: Duration = Duration::from_secs(20);
@@ -463,6 +472,40 @@ mod tests {
         look: impl FnMut() -> Result<Option<Seen>, String>,
     ) -> Result<Ended, String> {
         super::until(goal, watch, timeout, &|| false, look)
+    }
+
+    #[test]
+    fn a_time_to_be_stable_that_is_as_long_as_the_time_limit_is_refused() {
+        let made = |condition, timeout_ms| {
+            let wait = Wait {
+                condition,
+                timeout_ms,
+                ..wait(vec![], vec![], 0.0)
+            };
+            Watch::new(&wait).is_ok()
+        };
+        for (still_ms, timeout_ms, possible) in [
+            (999, 1000, true),
+            (1000, 1000, false),
+            (1001, 1000, false),
+            (0, 0, true),
+        ] {
+            for condition in [
+                Condition::Stable(still_ms),
+                Condition::Settled {
+                    still_ms,
+                    within_ms: None,
+                },
+                Condition::Differs {
+                    png: vec![],
+                    still_ms,
+                    whole: false,
+                },
+            ] {
+                let of = format!("{condition:?} within {timeout_ms}");
+                assert_eq!(made(condition, timeout_ms), possible, "{of}");
+            }
+        }
     }
 
     #[test]
