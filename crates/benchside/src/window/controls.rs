@@ -78,6 +78,8 @@ pub struct Controls {
     /// The part of a motion below one step.
     rest: Vec2,
     front: Front,
+    /// A text of the window is typed on the target.
+    busy: bool,
     /// The last press was on the picture, and the main window was not drawn since.
     pressed: bool,
     /// How many events of the last input egui did not get, as the window was not
@@ -163,6 +165,7 @@ impl Controls {
             wheel: Wheel::default(),
             rest: Vec2::ZERO,
             front: Front::default(),
+            busy: false,
             pressed: false,
             left: 0,
         }
@@ -240,11 +243,16 @@ impl Controls {
             target.is_some_and(|t| t.is_at(at, self.focus)) && !covered(at)
         };
         self.active
-            && self.gate.is_open()
+            && self.is_open()
             && match self.mode {
                 Mode::Absolute => self.pointer.is_some_and(over),
                 Mode::Relative { locked } => locked,
             }
+    }
+
+    /// Whether anything of the window is for the target now.
+    fn is_open(&self) -> bool {
+        !self.busy && self.gate.is_open()
     }
 
     /// Release what this window pressed, and the pointer.
@@ -276,19 +284,26 @@ impl Controls {
     }
 
     /// Take the target's events out of `raw`. Those of another window than the
-    /// main one are not the target's.
-    pub fn take(&mut self, ctx: &Context, raw: &mut RawInput) {
+    /// main one are not the target's. `busy`: a text is typed, and nothing may come
+    /// between its characters.
+    pub fn take(&mut self, ctx: &Context, raw: &mut RawInput, busy: bool) {
         // eframe gives them to whichever window is drawn next.
         let left = std::mem::take(&mut self.left);
         if raw.viewport_id != ViewportId::ROOT {
             return;
         }
-        if !self.gate.is_open() {
-            // Nothing is the target's, and what was is already let go of.
+        self.busy = busy;
+        if !self.is_open() {
+            // Nothing is the target's, and what was is let go of.
             self.let_go(ctx);
             self.active = raw.focused;
             for event in &raw.events[left..] {
                 self.set_aside(event, true);
+                match event {
+                    Event::PointerMoved(at) => self.pointer = Some(*at),
+                    Event::PointerGone => self.pointer = None,
+                    _ => {}
+                }
             }
             if self.target.is_some() && !self.front.typing && !self.front.open {
                 // They were meant for the target, not for the buttons of the window.
@@ -855,7 +870,7 @@ mod tests {
                 events: vec![event],
                 ..Default::default()
             };
-            w.0.take(&ctx, &mut raw);
+            w.0.take(&ctx, &mut raw, false);
             let mut output = ctx.run_ui(raw, |ui| w.0.look(ui.ctx()));
             output.textures_delta.clear();
             ctx.input(|i| i.pointer.any_down())
@@ -957,7 +972,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            self.w.0.take(&self.ctx, &mut raw);
+            self.w.0.take(&self.ctx, &mut raw, false);
             let left = raw.events.len();
             let mut output = self.ctx.run_ui(raw, |ui| {
                 if viewport_id != ViewportId::ROOT {
@@ -1156,7 +1171,7 @@ mod tests {
                 events: events.into_iter().collect(),
                 ..Default::default()
             };
-            self.w.0.take(&self.ctx, &mut raw);
+            self.w.0.take(&self.ctx, &mut raw, false);
             let mut output = self.ctx.run_ui(raw, |ui| {
                 let field = TextEdit::singleline(&mut self.text).desired_width(100.0);
                 if self.menu {
@@ -1301,7 +1316,7 @@ mod tests {
                 events,
                 ..Default::default()
             });
-            self.w.0.take(&self.ctx, &mut raw);
+            self.w.0.take(&self.ctx, &mut raw, false);
             raw
         }
 
@@ -1396,6 +1411,8 @@ mod tests {
         ctx: Context,
         w: Window,
         clicked: bool,
+        /// A text is typed.
+        busy: bool,
     }
 
     impl WithButton {
@@ -1404,6 +1421,7 @@ mod tests {
                 ctx: Context::default(),
                 w: Window::new(Mode::Absolute),
                 clicked: false,
+                busy: false,
             };
             window.frame(vec![]);
             window
@@ -1416,7 +1434,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            self.w.0.take(&self.ctx, &mut raw);
+            self.w.0.take(&self.ctx, &mut raw, self.busy);
             let mut output = self.ctx.run_ui(raw, |ui| {
                 self.clicked |= ui.button("Panel").clicked();
                 self.w.0.look(ui.ctx());
@@ -1438,6 +1456,47 @@ mod tests {
         window.stroke(Key::Tab);
         window.stroke(Key::Enter);
         assert!(!window.clicked);
+    }
+
+    #[test]
+    fn nothing_comes_between_the_characters_of_a_text() {
+        let mut window = WithButton::new();
+        let held = key(Key::ShiftLeft, true);
+        window.frame(vec![Event::PointerMoved(INSIDE), held]);
+        assert_eq!(window.w.0.keys, [0xE1]);
+        assert!(window.w.0.points());
+        window.busy = true;
+        window.frame(vec![key(Key::A, true), click(INSIDE, true), wheel(1.0)]);
+        assert_eq!(
+            (&window.w.0.keys[..], &window.w.0.buttons[..]),
+            (&[][..], &[][..])
+        );
+        assert!(!window.w.0.points());
+        window.stroke(Key::Tab);
+        window.stroke(Key::Enter);
+        assert!(!window.clicked);
+        window.frame(vec![key(Key::A, false), click(INSIDE, false)]);
+        window.busy = false;
+        window.frame(vec![key(Key::A, true), click(INSIDE, true)]);
+        assert_eq!(window.w.0.keys, [0x04]);
+        assert_eq!(window.w.0.buttons, [Button::Left]);
+    }
+
+    #[test]
+    fn the_target_has_the_pointer_after_a_text_wherever_it_went_meanwhile() {
+        let mut window = WithButton::new();
+        for (at, over) in [(INSIDE, true), (OUTSIDE, false), (INSIDE, true)] {
+            window.busy = true;
+            window.frame(vec![Event::PointerMoved(at)]);
+            window.busy = false;
+            window.frame(vec![]);
+            assert_eq!(window.w.0.points(), over);
+        }
+        window.busy = true;
+        window.frame(vec![Event::PointerGone]);
+        window.busy = false;
+        window.frame(vec![]);
+        assert!(!window.w.0.points());
     }
 
     #[test]
@@ -1492,7 +1551,7 @@ mod tests {
                 events: vec![key.clone()],
                 ..Default::default()
             };
-            w.0.take(&ctx, &mut raw);
+            w.0.take(&ctx, &mut raw, false);
             raw.events.len()
         };
         assert_eq!(take(ViewportId::ROOT), 0);

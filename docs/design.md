@@ -83,7 +83,9 @@ device is in use. A restart of Windows that is still needed is said there too.
 
 **Menus** hold what is done in one or two clicks: Send, Mouse, Sound, View,
 More. Send has the combinations that the system of this computer may keep for
-itself, the three lock keys, and a field for text. A lock key is marked while it is on
+itself, the three lock keys, and a field for text. Until such a text is typed or
+stopped, the target gets no mouse and no other keys, because one in between would
+change what the rest of the text does. A lock key is marked while it is on
 at the target, and the menu stays open behind it to show that. While one is open, the target gets no mouse and no keys, so that the click
 that closes it does nothing there. It closes by itself after a combination of keys,
 after a text was typed to its end and after another way for the mouse to move, because

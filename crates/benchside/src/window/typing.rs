@@ -131,9 +131,18 @@ impl Typing {
                 Reply::wait(taken).map_err(|e| e.to_string())
             };
             let news = type_all(strokes, &progress, &*repaint, send);
+            // Before the repaint, for `is_busy`.
+            drop(progress);
             let _ = ended.send(news);
             repaint();
         });
+    }
+
+    /// Whether a text is being typed. Not from [`Typing::news`], which only the bar asks
+    /// for: without one the end would not be seen.
+    pub fn is_busy(&self) -> bool {
+        let work = self.work.as_ref();
+        work.is_some_and(|w| Arc::strong_count(&w.progress) > 1)
     }
 
     /// Leave out what is not typed yet.
@@ -322,6 +331,40 @@ mod tests {
         assert_eq!(news, News::Failed("refused".into()));
         assert_eq!(sent.len(), 3);
         assert_eq!(sent[2], [Action::CapsLockBack]);
+    }
+
+    #[test]
+    fn it_is_busy_until_the_text_ends_also_if_nobody_asks_how_it_went() {
+        let no_chip = || Err::<Chip<Ch343>, String>("none".into());
+        let (_running, input) = device::input::start(no_chip, Default::default(), Arc::new(|| {}));
+        let (told, changed) = mpsc::channel();
+        let told = std::sync::Mutex::new(told);
+        let mut typing = Typing::new(Arc::new(move || {
+            let _ = told.lock().unwrap().send(());
+        }));
+        assert!(!typing.is_busy());
+        typing.text = "ab".into();
+        typing.start(&Gate::new(Arc::new(|| {})), &input);
+        // The end is all there is to tell: without a chip nothing is typed.
+        changed
+            .recv_timeout(Duration::from_secs(5))
+            .expect("an end");
+        assert!(!typing.is_busy());
+    }
+
+    #[test]
+    fn it_is_busy_as_long_as_the_thread_that_types_is_there() {
+        let mut typing = Typing::new(Arc::new(|| {}));
+        let of_the_thread = Arc::<Progress>::default();
+        typing.work = Some(Work {
+            total: 2,
+            progress: of_the_thread.clone(),
+            end: mpsc::channel().1,
+        });
+        assert!(typing.is_busy());
+        // Also when it panics.
+        drop(of_the_thread);
+        assert!(!typing.is_busy());
     }
 
     #[test]

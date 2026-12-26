@@ -441,7 +441,7 @@ impl App {
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        self.controls.take(ctx, raw);
+        self.controls.take(ctx, raw, self.typing.is_busy());
     }
 
     /// Also runs while the window is hidden.
