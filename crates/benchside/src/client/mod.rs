@@ -237,21 +237,29 @@ fn settings(picture: &Picture) -> String {
     )
 }
 
-/// The running owners of this version, and what is wrong with the others.
-fn owners() -> Result<(Vec<Client<Stream>>, Vec<ipc::Error>), String> {
-    let streams = ipc::local::owners().map_err(|e| format!("cannot look for Benchside: {e}"))?;
+/// The running owners of this version, and what is wrong with the others. Only
+/// as far as the one of the `wanted` device, if that answers.
+fn owners(wanted: Option<&str>) -> Result<(Vec<Client<Stream>>, Vec<ipc::Error>), String> {
+    let answers = ipc::local::owners().map_err(|e| format!("cannot look for Benchside: {e}"))?;
     let (mut clients, mut errors) = (Vec::new(), Vec::new());
-    for stream in streams {
-        match Client::new(stream) {
-            Ok(client) => clients.push(client),
+    for answer in answers {
+        match answer {
+            Ok(client) => {
+                let found = wanted.is_some() && serial(client.about()) == wanted;
+                clients.push(client);
+                if found {
+                    break;
+                }
+            }
             Err(e) => errors.push(e),
         }
     }
+    clients.sort_by_key(|c| c.about().pid);
     Ok((clients, errors))
 }
 
 fn find(wanted: Option<&str>) -> Result<Client<Stream>, String> {
-    let (mut clients, errors) = owners()?;
+    let (mut clients, errors) = owners(wanted)?;
     let abouts: Vec<&About> = clients.iter().map(Client::about).collect();
     match choose(&abouts, wanted) {
         Ok(i) => Ok(clients.swap_remove(i)),
@@ -261,8 +269,7 @@ fn find(wanted: Option<&str>) -> Result<Client<Stream>, String> {
 
 /// Which of the `running` owners to use. Never one of several by itself.
 fn choose(running: &[&About], wanted: Option<&str>) -> Result<usize, String> {
-    let serial = |a: &About| a.device.as_ref().and_then(|d| d.serial.clone());
-    let fits = |a: &About| wanted.is_none() || serial(a).as_deref() == wanted;
+    let fits = |a: &About| wanted.is_none() || serial(a) == wanted;
     let found: Vec<usize> = (0..running.len()).filter(|&i| fits(running[i])).collect();
     match (found[..].as_ref(), wanted) {
         ([one], _) => Ok(*one),
@@ -278,6 +285,10 @@ fn choose(running: &[&About], wanted: Option<&str>) -> Result<usize, String> {
     }
 }
 
+fn serial(owner: &About) -> Option<&str> {
+    owner.device.as_ref()?.serial.as_deref()
+}
+
 /// Its device in words.
 fn name(owner: &About) -> String {
     match &owner.device {
@@ -290,7 +301,7 @@ fn name(owner: &About) -> String {
 }
 
 fn devices(json: bool) -> Result<(), String> {
-    let (clients, errors) = owners()?;
+    let (clients, errors) = owners(None)?;
     for e in errors {
         eprintln!("benchside: {e}");
     }

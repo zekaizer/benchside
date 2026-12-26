@@ -82,16 +82,17 @@ impl Place {
         Ok(Listener { socket, path })
     }
 
-    pub fn connect_all(&self) -> io::Result<Vec<Stream>> {
+    /// Also what owners left behind that were killed: those refuse.
+    pub fn owners(&self) -> io::Result<Vec<Address>> {
         match self.check() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             checked => checked?,
         }
-        let sockets = self.sockets()?.into_iter();
-        // One that refuses was left behind.
-        Ok(sockets
-            .filter_map(|path| UnixStream::connect(path).ok())
-            .collect())
+        let address = |path: PathBuf| {
+            let process = path.file_stem()?.to_str()?.parse().ok()?;
+            Some(Address { process, path })
+        };
+        Ok(self.sockets()?.into_iter().filter_map(address).collect())
     }
 
     fn sockets(&self) -> io::Result<Vec<PathBuf>> {
@@ -120,6 +121,20 @@ impl Place {
 /// Whether it is a directory that only `user` can use.
 fn private(directory: &Metadata, user: u32) -> bool {
     directory.is_dir() && directory.uid() == user && directory.permissions().mode() & 0o077 == 0
+}
+
+/// Where the owner with this process listens.
+#[derive(Debug)]
+pub struct Address {
+    pub process: u32,
+    path: PathBuf,
+}
+
+impl Address {
+    /// Waits as long as the owner is there and takes nobody.
+    pub fn connect(&self) -> io::Result<Stream> {
+        UnixStream::connect(&self.path)
+    }
 }
 
 pub struct Listener {
@@ -161,7 +176,7 @@ mod tests {
         DirBuilder::new().create(&place.directory).unwrap();
         fs::set_permissions(&place.directory, fs::Permissions::from_mode(0o755)).unwrap();
         let refused = io::ErrorKind::PermissionDenied;
-        assert_eq!(place.connect_all().unwrap_err().kind(), refused);
+        assert_eq!(place.owners().unwrap_err().kind(), refused);
         assert_eq!(place.listen().map(|_| ()).unwrap_err().kind(), refused);
     }
 
@@ -187,10 +202,12 @@ mod tests {
             .unwrap();
         let stale = place.directory.join("1.sock");
         drop(UnixListener::bind(&stale).unwrap());
-        assert_eq!(place.connect_all().unwrap().len(), 0);
+        assert!(place.owners().unwrap()[0].connect().is_err());
         let listener = place.listen().unwrap();
         assert!(!stale.exists());
-        assert_eq!(place.connect_all().unwrap().len(), 1);
+        let owners = place.owners().unwrap();
+        assert_eq!(owners[0].process, std::process::id());
+        assert!(owners.len() == 1 && owners[0].connect().is_ok());
         drop(listener);
         assert_eq!(place.sockets().unwrap(), [] as [PathBuf; 0]);
     }
