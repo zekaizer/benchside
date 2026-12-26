@@ -7,7 +7,8 @@ use usb::Location;
 #[derive(Default)]
 struct Plugs {
     attached: Vec<Unit>,
-    /// So many more looks find nothing.
+    /// So many more looks without a stream do not find the first of them, as on
+    /// macOS after a device was given back.
     away: usize,
     /// Opening fails with this.
     broken: Option<String>,
@@ -80,9 +81,9 @@ impl diag::Sample for Nothing {
 impl Bus for Fake {
     fn list(&mut self) -> Result<Vec<Unit>, String> {
         let mut p = self.0.lock().unwrap();
-        if p.away > 0 {
+        if p.away > 0 && p.running == 0 {
             p.away -= 1;
-            return Ok(Vec::new());
+            return Ok(p.attached.iter().skip(1).cloned().collect());
         }
         Ok(p.attached.clone())
     }
@@ -279,7 +280,7 @@ fn an_unplugged_device_is_taken_again_and_no_other() {
 #[test]
 fn the_unit_that_was_in_use_stays_the_wanted_one_if_its_twin_is_found() {
     let twins = [unit("A", 1), unit("A", 2)];
-    let b = Bench::new(&twins, Wanted::Unit(twins[0].clone()));
+    let b = Bench::new(&twins[..1], Wanted::Unit(twins[0].clone()));
     b.until("live A #1");
     b.usb.0.lock().unwrap().broken = Some("busy".into());
     b.plug(&twins[1..]);
@@ -288,6 +289,57 @@ fn the_unit_that_was_in_use_stays_the_wanted_one_if_its_twin_is_found() {
     let device = b.device.handle();
     assert!(matches!(device.state(), State::Failed { unit: Some(u), .. } if u == twins[1]));
     assert_eq!(device.wanted(), Wanted::Unit(twins[0].clone()));
+}
+
+#[track_caller]
+fn in_use(b: &Bench) -> Unit {
+    match b.device.state() {
+        State::Live(live) => live.unit,
+        other => panic!("{other}"),
+    }
+}
+
+#[test]
+fn a_twin_that_was_attached_too_does_not_take_the_place_of_an_unplugged_device() {
+    let twins = [unit("A", 1), unit("A", 2)];
+    let b = Bench::new(&twins, Wanted::Unit(twins[0].clone()));
+    b.until("live A #1");
+    b.plug(&twins[1..]);
+    b.end_stream("unplugged");
+    b.until("waiting");
+    // Both can be gone for a while, as when a hub is unplugged.
+    for attached in [&[], &twins[1..]] {
+        b.plug(attached);
+        let device = b.device.handle();
+        device.reopen();
+        // Answered after the look.
+        assert!(device.set_picture_settings(brightness(0)).recv().is_err());
+        assert_eq!(name(&device.state()), "waiting");
+    }
+    // It is still followed to another port, and back.
+    b.plug(&[twins[1].clone(), unit("A", 3)]);
+    b.until("live A #2");
+    assert_eq!(in_use(&b), unit("A", 3));
+    b.plug(&twins);
+    b.device.handle().reopen();
+    b.until("live A #3");
+    assert_eq!(in_use(&b), twins[0]);
+}
+
+#[test]
+fn a_twin_that_was_plugged_in_later_is_not_opened_when_the_device_is_opened_again() {
+    let twins = [unit("A", 1), unit("A", 2)];
+    let ways: [fn(&Handle); 2] = [|d| d.use_mode(MODES[1]), Handle::reopen];
+    for again in ways {
+        let b = Bench::new(&twins[..1], Wanted::Any);
+        b.until("live A #1");
+        never_unplugged(&b, "live A #2", |usb, device| {
+            usb.attached = twins.to_vec();
+            usb.away = 1;
+            again(device);
+        });
+        assert_eq!(in_use(&b), twins[0]);
+    }
 }
 
 #[test]
@@ -399,6 +451,7 @@ fn changes_of_the_bars_and_of_the_settings_are_told_once() {
         mode: None,
         settings: Arc::default(),
         attached: Arc::default(),
+        beside: Vec::new(),
         memory: Box::new(()),
         settings_of: None,
         state: Arc::new(Mutex::new(State::Waiting(Wanted::Any))),

@@ -368,6 +368,7 @@ impl Device {
             mode: None,
             settings: settings.clone(),
             attached: attached.clone(),
+            beside: Vec::new(),
             memory,
             settings_of: None,
             events: events.clone(),
@@ -421,6 +422,9 @@ struct Worker<B> {
     settings: Arc<Mutex<PictureSettings>>,
     /// For [`Handle::attached`].
     attached: Arc<Mutex<Vec<Unit>>>,
+    /// All that were attached when the wanted one last was. The others are other
+    /// devices, not that one at another port, also with the same serial number.
+    beside: Vec<Unit>,
     memory: Box<dyn Memory>,
     /// The one that `settings` are for.
     settings_of: Option<Unit>,
@@ -513,6 +517,9 @@ impl<B: Bus> Worker<B> {
                 (Ok(Event::Reopen), phase) => {
                     tracing::info!(target: "device", "opening the device again");
                     self.busy = 0;
+                    // Renews `beside` while it is attached. The look after it tells an
+                    // error.
+                    let _ = self.list();
                     // A missing one would be said to be opened until the next look.
                     let unplugged = matches!(*self.state.lock().unwrap(), State::Waiting(_));
                     if !unplugged && let Wanted::Unit(unit) = self.wanted() {
@@ -523,6 +530,8 @@ impl<B: Bus> Worker<B> {
                 }
                 (Ok(Event::UseMode(mode)), Phase::Streaming { stream, .. }) => {
                     self.mode = Some(mode);
+                    // As in `Reopen`.
+                    let _ = self.list();
                     if let Wanted::Unit(unit) = self.wanted() {
                         self.set(State::Opening(unit));
                     }
@@ -610,7 +619,18 @@ impl<B: Bus> Worker<B> {
     fn list(&mut self) -> Result<Vec<Unit>, String> {
         let attached = self.bus.list()?;
         self.attached.lock().unwrap().clone_from(&attached);
+        if self.missing(&attached).is_none() {
+            self.beside.clone_from(&attached);
+        }
         Ok(attached)
+    }
+
+    /// The wanted unit if it is none of `attached`.
+    fn missing(&self, attached: &[Unit]) -> Option<Unit> {
+        match self.wanted() {
+            Wanted::Unit(unit) if !attached.contains(&unit) => Some(unit),
+            _ => None,
+        }
     }
 
     fn wanted(&self) -> Wanted {
@@ -619,9 +639,13 @@ impl<B: Bus> Worker<B> {
 
     /// The device to use, or the state that the lack of one means.
     fn find(&mut self) -> Result<Unit, State> {
-        let attached = self
+        let mut attached = self
             .list()
             .map_err(|why| State::Failed { unit: None, why })?;
+        if let Some(unit) = self.missing(&attached) {
+            self.beside.retain(|u| *u != unit);
+            attached.retain(|u| !self.beside.contains(u));
+        }
         match choose(&attached, &self.wanted()) {
             Choice::One(unit) => Ok(unit),
             Choice::Wait => Err(State::Waiting(self.wanted())),
