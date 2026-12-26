@@ -31,6 +31,8 @@ mod view;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use ctrlc::set_handler as on_stop;
 use device::bars::Area;
 use device::{Device, Handle, Live, NOT_ADJUSTABLE, Notify, State, Unit, Wanted};
 use diag::events::{Log, Sink};
@@ -57,6 +59,8 @@ use theme::{BAR_HEIGHT, BUTTON_HEIGHT, PANEL_WIDTH, Palette};
 use typing::Typing;
 use view::{Placed, Ratio, Size};
 
+#[cfg(windows)]
+use crate::console::on_stop;
 use crate::files;
 use crate::gate::Gate;
 use crate::owner::Owner;
@@ -199,7 +203,7 @@ impl App {
         })));
         let closed = session.clone();
         // Not through the window: a hidden one may not react.
-        let handled = ctrlc::set_handler(move || {
+        let handled = on_stop(move || {
             drop(closed.lock().unwrap().take());
             std::process::exit(0);
         });

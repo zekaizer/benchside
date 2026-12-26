@@ -2,8 +2,12 @@
 
 use std::sync::{Arc, mpsc};
 
+#[cfg(unix)]
+use ctrlc::set_handler as on_stop;
 use device::{Device, State, Wanted};
 
+#[cfg(windows)]
+use crate::console::on_stop;
 use crate::owner::Owner;
 use crate::settings::Keeper;
 use crate::values::Values;
@@ -19,7 +23,7 @@ enum Event {
 pub fn run(wanted: Wanted) -> Result<(), String> {
     let (events, inbox) = mpsc::channel();
     let stop = events.clone();
-    ctrlc::set_handler(move || drop(stop.send(Event::Stop)))
+    on_stop(move || drop(stop.send(Event::Stop)))
         .map_err(|e| format!("cannot handle signals: {e}"))?;
     let notify = Arc::new(move || drop(events.send(Event::Changed)));
     // Dropped last, so that it writes every change.
