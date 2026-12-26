@@ -241,13 +241,20 @@ impl Step {
 
 #[cfg(test)]
 pub mod tests {
+    use std::sync::LazyLock;
+
     use super::*;
 
+    /// One for all tests: drivers can crash when they are opened several times
+    /// at once.
     pub fn device() -> (wgpu::Device, wgpu::Queue) {
-        let instance = wgpu::Instance::default();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
-            .expect("a GPU or a software Vulkan driver");
-        pollster::block_on(adapter.request_device(&Default::default())).unwrap()
+        static DEVICE: LazyLock<(wgpu::Device, wgpu::Queue)> = LazyLock::new(|| {
+            let instance = wgpu::Instance::default();
+            let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
+                .expect("a GPU or a software Vulkan driver");
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap()
+        });
+        DEVICE.clone()
     }
 
     /// Upload `frame`, show `area` of it at `out` pixels, read RGBA back.

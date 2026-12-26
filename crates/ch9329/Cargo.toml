@@ -1,6 +1,6 @@
 [package]
 name = "ch9329"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 license.workspace = true
 description = "The CH9329 of a NanoKVM-USB: keyboard and mouse reports to the target, each with its result"

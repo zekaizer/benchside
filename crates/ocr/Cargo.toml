@@ -1,6 +1,6 @@
 [package]
 name = "ocr"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 license.workspace = true
 description = "Reads the text in a picture of a screen, with models that are installed beside the program"

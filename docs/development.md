@@ -44,16 +44,21 @@ Rust library. It stops at a crate that brings no text and has none in
 
 ## Releases
 
-Set the version in `crates/benchside/Cargo.toml` and publish a GitHub release with
-the tag `v` and that version, such as `v0.1.0`. The workflow
-[release](../.github/workflows/release.yml) then builds the programs with
-`tools/dist.sh` and attaches one archive for each system, with the version in its
-name, and `SHA256SUMS`. An archive holds the program and the licenses of what is in it. A
-tag that is not the version gets no programs.
+Set the version in `Cargo.toml`, which all crates have, let `cargo check` put it in
+`Cargo.lock`, and publish a GitHub release with the tag `v` and that version, such as
+`v0.1.0`. The workflow
+[release](../.github/workflows/release.yml) then runs the tests on each system, builds
+the programs with `tools/dist.sh` and attaches one archive for each system, with the
+version in its name, and `SHA256SUMS`. An archive holds the program and the licenses of
+what is in it. A tag that is not the version gets no programs, nor does a release whose
+tests fail.
 
 After a push to `main` that changes more than documents, or started by hand, the
-workflow only builds. The archives are then in the run, under Artifacts, with the
-first seven digits of the commit in place of the version.
+workflow only tests and builds. The archives are then in the run, under Artifacts,
+with the first seven digits of the commit in place of the version.
+
+The workflow names the version of Rust, in `RUST`, and the commit of each action, so
+that a release does not change with them. Raise them there.
 
 ## Documents
 
