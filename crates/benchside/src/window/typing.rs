@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use device::input::{Action, Input, Reply};
 use device::{Notify, text};
-use eframe::egui::{Align2, Key, Margin, RichText, TextEdit, Ui};
+use eframe::egui::{Align2, Event, Key, Margin, RichText, TextEdit, Ui};
 
 use super::bar::button_width;
 use super::theme::{MENU_WIDTH, Palette};
@@ -48,8 +48,8 @@ struct Work {
 
 pub struct Typing {
     text: String,
-    /// The character that no key types.
-    refused: Option<char>,
+    /// Why nothing was typed or pasted.
+    refused: Option<String>,
     work: Option<Work>,
     last: Option<(Instant, News)>,
     /// All of the text was typed since the last frame.
@@ -75,6 +75,7 @@ impl Typing {
         if self.done {
             ui.close();
         }
+        ui.input_mut(|i| i.events.retain_mut(|event| self.takes(event)));
         let (label, about) = match self.work {
             None => ("Type", "Types on a US keyboard layout"),
             Some(_) => ("Stop", STOP),
@@ -101,10 +102,25 @@ impl Typing {
             None if entered || button.clicked() => self.start(gate, input),
             _ => {}
         }
-        if let Some(c) = self.refused {
-            let text = format!("Nothing typed: a US keyboard has no key for {c:?}.");
-            ui.label(RichText::new(text).color(Palette::of(ui).error));
+        if let Some(why) = &self.refused {
+            ui.label(RichText::new(why).color(Palette::of(ui).error));
         }
+    }
+
+    /// Whether the field gets `event`. It would make a space of a line break.
+    fn takes(&mut self, event: &mut Event) -> bool {
+        let (Event::Paste(text) | Event::MiddleClickPaste { text, .. }) = event else {
+            return true;
+        };
+        let line_breaks = ['\r', '\n'];
+        // Who copies a whole line has the one at its end too.
+        text.truncate(text.trim_end_matches(line_breaks).len());
+        let several = text.contains(line_breaks);
+        if several {
+            let why = "Nothing pasted: the text has several lines. Paste one at a time.";
+            self.refused = Some(why.into());
+        }
+        !several
     }
 
     fn start(&mut self, gate: &Gate, input: &Input) {
@@ -112,10 +128,12 @@ impl Typing {
             Ok(strokes) if strokes.is_empty() => return,
             Ok(strokes) => strokes,
             Err(c) => {
-                self.refused = Some(c);
+                let why = format!("Nothing typed: a US keyboard has no key for {c:?}.");
+                self.refused = Some(why);
                 return;
             }
         };
+        self.refused = None;
         let progress = Arc::<Progress>::default();
         let (ended, end) = mpsc::channel();
         self.work = Some(Work {
@@ -234,15 +252,34 @@ mod tests {
             menu
         }
 
+        fn with_the_focus() -> Menu {
+            let mut menu = Menu::new();
+            // egui finds out how large the menu is before it shows it.
+            menu.frame(vec![]);
+            menu.frame(vec![Event::Key {
+                key: Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }]);
+            assert!(menu.ctx.text_edit_focused());
+            menu
+        }
+
         fn open(&self) {
             Popup::open_id(&self.ctx, Id::unique("menu"));
         }
 
         /// As the bar does it. Returns whether the menu is open.
-        fn frame(&mut self) -> bool {
+        fn frame(&mut self, events: Vec<Event>) -> bool {
             self.typing.news(Instant::now());
             let mut open = false;
-            let mut output = self.ctx.run_ui(RawInput::default(), |ui| {
+            let raw = RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = self.ctx.run_ui(raw, |ui| {
                 let id = Id::unique("menu");
                 Popup::new(id, ui.ctx().clone(), Pos2::ZERO, ui.layer_id())
                     .open_memory(None)
@@ -251,6 +288,47 @@ mod tests {
             });
             output.textures_delta.clear();
             open
+        }
+    }
+
+    #[test]
+    fn a_line_that_is_pasted_does_not_end_with_a_space() {
+        for (pasted, line) in [
+            ("hunter2", "hunter2"),
+            ("hunter2\n", "hunter2"),
+            ("a\r\n", "a"),
+            ("a \n\n", "a "),
+            ("\n", ""),
+        ] {
+            let mut menu = Menu::with_the_focus();
+            menu.frame(vec![Event::Paste(pasted.into())]);
+            assert_eq!(menu.typing.text, line, "{pasted:?}");
+            assert_eq!(menu.typing.refused, None, "{pasted:?}");
+        }
+    }
+
+    #[test]
+    fn several_lines_are_not_pasted_as_one() {
+        let mut menu = Menu::with_the_focus();
+        menu.frame(vec![Event::Paste("ls".into())]);
+        menu.frame(vec![Event::Paste("cd /tmp\nls".into())]);
+        assert_eq!(menu.typing.text, "ls");
+        menu.frame(vec![]);
+        assert!(menu.typing.refused.is_some());
+        menu.typing.start(&menu.gate, &menu.input);
+        assert_eq!(menu.typing.refused, None, "what is there can be typed");
+    }
+
+    #[test]
+    fn why_nothing_was_typed_or_pasted_is_told_until_the_field_changes() {
+        for refused in ["\u{e9}", "a\nb"] {
+            let mut menu = Menu::with_the_focus();
+            menu.frame(vec![Event::Paste(refused.into())]);
+            menu.typing.start(&menu.gate, &menu.input);
+            menu.frame(vec![]);
+            assert!(menu.typing.refused.is_some(), "{refused:?}");
+            menu.frame(vec![Event::Text("a".into())]);
+            assert_eq!(menu.typing.refused, None, "{refused:?}");
         }
     }
 
@@ -272,16 +350,19 @@ mod tests {
                 progress: Default::default(),
                 end: on_end,
             });
-            assert!(menu.frame(), "there is a button to stop it");
+            assert!(menu.frame(vec![]), "there is a button to stop it");
             assert_eq!(menu.typing.text, "hunter2");
             if let Some(end) = end.clone() {
                 ended.send(end).unwrap();
             }
             drop(ended);
-            assert_eq!(menu.frame(), !done, "{end:?}");
+            assert_eq!(menu.frame(vec![]), !done, "{end:?}");
             assert_eq!(menu.typing.text.is_empty(), done, "{end:?}");
             menu.open();
-            assert!(menu.frame() && menu.frame(), "it can be opened again");
+            assert!(
+                menu.frame(vec![]) && menu.frame(vec![]),
+                "it can be opened again"
+            );
         }
     }
 

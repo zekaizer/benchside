@@ -26,10 +26,10 @@ steps** under **Mouse** and click the picture: the mouse then belongs to the
 target until you press the right Ctrl key, or on a Mac the right Option key.
 
 **Send** has combinations that your own computer may keep for itself, like
-Ctrl+Alt+Del, Alt+Tab and Win+L, and a field for text. Win is Cmd on a Mac. The text
-is typed as on a US keyboard, so the target needs that layout. If Caps Lock is on at the
-target, it is turned off for the text and then on again. Your own keys and mouse do not
-reach the target until the text is typed or you stop it.
+Ctrl+Alt+Del, Alt+Tab and Win+L, and a field for a line of text. Win is Cmd on a Mac.
+The text is typed as on a US keyboard, so the target needs that layout. If Caps Lock is
+on at the target, it is turned off for the text and then on again. Your own keys and
+mouse do not reach the target until the text is typed or you stop it.
 
 **Send** also shows which of the lock keys are on at the target, and a click on one turns
 it on or off. They can differ from those of your own keyboard.
