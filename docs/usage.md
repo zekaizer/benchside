@@ -34,7 +34,8 @@ mouse do not reach the target until the text is typed or you stop it.
 **Send** also shows which of the lock keys are on at the target, and a click on one turns
 it on or off. They can differ from those of your own keyboard.
 
-The keys of the numeric keypad arrive as those of the top row. The Hangul/English key
+The keys of the numeric keypad arrive as those of the main part of the keyboard. Two
+differ: the + arrives as itself, and the * does not arrive. The Hangul/English key
 arrives if your keyboard sends it as the right Alt key, which Korean Windows usually
 takes for it; one with a code of its own does not. `benchside key` can send
 all of these, see [Scripts](scripts.md).

@@ -3,7 +3,7 @@
 use eframe::egui::Key::{self, *};
 
 /// Keys whose usages follow each other, with the first one's.
-const ROWS: [(u8, &[Key]); 9] = [
+const ROWS: [(u8, &[Key]); 10] = [
     (
         0x04,
         &[
@@ -73,6 +73,8 @@ const ROWS: [(u8, &[Key]); 9] = [
             NumLock,
         ],
     ),
+    // Of the keypad: its key of the top row would need Shift.
+    (0x57, &[Plus]),
     (0x64, &[IntlBackslash, Menu, Power]),
     (
         0x68,
@@ -100,7 +102,6 @@ pub fn usage(key: Key) -> Option<u8> {
     // Characters that share a key of a US keyboard, for events without a
     // physical key.
     let key = match key {
-        Plus => Equals,
         OpenCurlyBracket => OpenBracket,
         CloseCurlyBracket => CloseBracket,
         Pipe => Backslash,
@@ -142,7 +143,7 @@ mod tests {
             (AudioVolumeDown, 0x81),
             (ShiftLeft, 0xE1),
             (SuperRight, 0xE7),
-            (Plus, 0x2E),
+            (Plus, 0x57),
         ] {
             assert_eq!(usage(key), Some(expected), "{key:?}");
         }
