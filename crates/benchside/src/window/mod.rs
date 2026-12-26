@@ -10,6 +10,7 @@ mod dot;
 mod fonts;
 mod gpu;
 mod grip;
+mod holder;
 mod icon;
 mod kept;
 mod keys;
@@ -52,6 +53,7 @@ use controls::Controls;
 use diagnostics::Diagnostics;
 use dot::Dot;
 use grip::Grip;
+use holder::Holder;
 use kept::{Placing, Taste};
 use reveal::{Brief, Pointer, Reveal, Trail};
 use shots::Shots;
@@ -149,6 +151,7 @@ struct App {
     grip: Grip,
     /// That the window has.
     title: String,
+    holder: Holder,
     controls: Controls,
     dot: Dot,
     shots: Shots,
@@ -218,6 +221,7 @@ impl App {
             session,
             device: handle,
             title: NAME.into(),
+            holder: Holder::new(repaint.clone()),
             controls: Controls::new(gate.clone()),
             dot: Dot::default(),
             shots: Shots::new(files::pictures().map(|p| p.join(NAME)), repaint.clone()),
@@ -402,6 +406,9 @@ impl App {
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new(title).heading());
                     ui.label(RichText::new(detail).color(colour));
+                    if let Some(advice) = self.holder.advice() {
+                        ui.label(RichText::new(advice).color(p.muted));
+                    }
                     #[cfg(windows)]
                     {
                         if let State::NotSetUp(_) = state {
@@ -449,6 +456,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
         }
+        self.holder.follow(&state);
         let stream = match state {
             State::Live(live) => Some(live.generation),
             _ => None,
