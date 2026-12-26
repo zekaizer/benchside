@@ -20,7 +20,10 @@ use crate::models::addresses;
 /// are done and with 2 on an error; `wait` and `--wait` end with 1 when the time
 /// is over.
 #[derive(Debug, Parser)]
-#[command(name = "benchside")]
+#[command(
+    name = "benchside",
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("BENCHSIDE_BUILD"), ")")
+)]
 pub struct Cli {
     /// The device to use; needed when there are several
     #[arg(long, value_name = "SERIAL", global = true)]
@@ -511,6 +514,19 @@ mod tests {
             "benchside wait stable 1s --device 12345678",
         ] {
             assert_eq!(parse(line).unwrap().wanted(), named, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_version_and_the_build_are_told() {
+        let expected = format!("benchside {} ({})\n", ipc::VERSION, crate::BUILD);
+        for line in ["benchside --version", "benchside -V"] {
+            let told = parse(line).unwrap_err();
+            assert_eq!(
+                (told.exit_code(), told.to_string()),
+                (0, expected.clone()),
+                "{line}"
+            );
         }
     }
 

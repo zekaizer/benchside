@@ -27,6 +27,7 @@ sudo ./benchside serve &                       # macOS; elsewhere without sudo
 | `text`, `wait text TEXT` | Prints the text on the screen, or waits for one |
 | `ocr install`, `ocr remove` | Installs or deletes the models for that |
 | `state` | Prints the diagnostic values |
+| `--version` | Prints the version and the build |
 
 A command ends with 0 once the keyboard chip took the input or the screen is as
 asked, with 1 when the time of a `wait` or `--wait` is over, and with 2 on an error.
