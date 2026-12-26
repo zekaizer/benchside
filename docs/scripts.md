@@ -109,10 +109,10 @@ that sleeps ends once it shows something.
 `--region` limits a `wait`, and a `screenshot`, to a part of the picture. A clock or a
 blinking cursor is a change too: `wait differ` would end at once and
 `wait stable` never. Name the parts to look at or the ones to leave out, as often
-as needed:
+as needed. The first of these leaves out a clock:
 
 ```sh
-./benchside wait differ before.png --ignore 1480,0,184,36      # all but the clock
+./benchside wait differ before.png --ignore 1480,0,184,36
 ./benchside wait stable 2s --region 0,0,800,600:2 --region 900,200,400,300
 ```
 
@@ -137,19 +137,22 @@ the picture unless `--save-region X,Y,WIDTH,HEIGHT` or, where something changed,
 ## Text on the screen
 
 Benchside can read Latin letters and Korean from the picture. The models for it are not
-part of the program. Install them once, as yourself and without `sudo`:
+part of the program. Install them once, as yourself and without `sudo`: 50 MB from
+Hugging Face, or with `--from` from a folder:
 
 ```sh
-./benchside ocr install                        # 50 MB, from Hugging Face
-./benchside ocr install --from models          # or from a folder, without a network
+./benchside ocr install
+./benchside ocr install --from models
 ```
 
 It prints the folder in which they are. For a computer without a network, copy that
 folder from another one, or download the files that `benchside ocr install --help` lists;
 their names do not matter. `ocr remove` deletes them.
 
+`text` prints a line for each line of text:
+
 ```sh
-./benchside text --region 0,0,960,540          # a line of text per line
+./benchside text --region 0,0,960,540
 ./benchside wait text "login:" --timeout 2m
 204,388,71,20
 ```
