@@ -189,8 +189,9 @@ What is read is a guess: 0 and O, or 1, l and I, are easily mixed up, and spaces
 `wait text` takes them as the same, leaves out spaces and upper or lower case, and takes
 what is nearly as likely as what was read, so one other letter may be in it. But the end
 of one word and the beginning of the next are not one word: `ok` is not found in
-`to keep`. Nor are letters within a word taken for a number, unless they could well be
-one: `100` is not found in `Looking`. It also
+`to keep`. Nor are two numbers one number: `100` is not found in `10 0`. Nor are letters
+within a word taken for a number, unless they could well be one: `100` is not found in
+`Looking`. It also
 finds a backslash on Korean Windows, which draws a ₩ that `text` prints as W or #.
 Do not rely on a number that `text` prints without looking at the picture.
 

@@ -204,7 +204,8 @@ impl Wanted {
                 let letter = of(&|letter| letter.is_some_and(fits)) - read;
                 let gone_on = better(behind[i], within[i]);
                 let gap = match self.signs.get(i + 1) {
-                    Some(next) if next.apart || !in_words => space,
+                    Some(next) if next.apart => space,
+                    Some(next) if !in_words && !wanted.in_number_with(next) => space,
                     _ => gap,
                 };
                 behind[i] = (gone_on.0 + gap, gone_on.1);
@@ -230,18 +231,27 @@ impl Wanted {
         !goes_on(self.signs.first(), before) && !goes_on(self.signs.last(), behind)
     }
 
-    /// Whether what was read at `places` can be a part of a word, or of several: with no
-    /// space where the text has none, and digits only for digits.
-    fn is_in_words(&self, row: &[&Piece], places: &[(usize, usize)]) -> bool {
-        let apart = |((p, l), (q, m)): ((usize, usize), (usize, usize))| {
+    /// The letters that were read at `places` with a space between them where the text has
+    /// none.
+    fn split(
+        &self,
+        row: &[&Piece],
+        places: &[(usize, usize)],
+    ) -> impl Iterator<Item = (&Sign, &Sign)> {
+        let apart = |(p, l): (usize, usize), (q, m): (usize, usize)| {
             let mut between = row[p].letters.iter().take(m).skip(l);
             p != q || between.any(|l| l.letter.is_whitespace())
         };
-        let pairs = places.windows(2).map(|pair| (pair[0], pair[1]));
-        if pairs
-            .zip(&self.signs[1..])
-            .any(|(pair, sign)| apart(pair) && !sign.apart)
-        {
+        let pairs = self.signs.windows(2).zip(places.windows(2));
+        pairs
+            .filter(move |(signs, at)| !signs[1].apart && apart(at[0], at[1]))
+            .map(|(signs, _)| (&signs[0], &signs[1]))
+    }
+
+    /// Whether what was read at `places` can be a part of a word, or of several: with no
+    /// space where the text has none, and digits only for digits.
+    fn is_in_words(&self, row: &[&Piece], places: &[(usize, usize)]) -> bool {
+        if self.split(row, places).next().is_some() {
             return false;
         }
         let other_kind = places
@@ -276,9 +286,10 @@ impl Wanted {
             let letter = |piece: usize, l: usize| row[piece].letters.get(l).map(|l| l.letter);
             let before = from.checked_sub(1).and_then(|l| letter(first, l));
             let behind = letter(last, to + 1);
+            let places: Vec<_> = places.collect();
             if !part.iter().zip(&self.signs).all(same)
-                || !(self.is_whole(before, behind)
-                    || self.is_in_words(row, &places.collect::<Vec<_>>()))
+                || self.split(row, &places).any(|(a, b)| a.in_number_with(b))
+                || !(self.is_whole(before, behind) || self.is_in_words(row, &places))
             {
                 at += 1;
                 continue;
@@ -310,6 +321,11 @@ impl Wanted {
 }
 
 impl Sign {
+    /// Whether they are of one number: what was read with a space between them is of two.
+    fn in_number_with(&self, next: &Sign) -> bool {
+        self.is_digit && next.is_digit
+    }
+
     fn is_like(&self, letter: char) -> bool {
         matches!(fold(letter)[..], [read] if alike(self.folded, read))
     }
@@ -478,6 +494,30 @@ mod tests {
             &[('e', 1.0)],
         ];
         assert_eq!(found("ok", &[unsure(&steps)]), []);
+    }
+
+    #[test]
+    fn a_number_is_not_made_of_two_numbers() {
+        let route = [piece("192.168.1.1 0.0.0.0 UG 20 0 3", (0, 0))];
+        for wanted in ["192.168.1.10", "200", "03"] {
+            assert_eq!(found(wanted, &route), [], "{wanted}");
+        }
+        // Spaces do not count beside anything else.
+        for wanted in ["192.168.1.1", "168.1", "20 0", "0 3", "UG20"] {
+            assert_eq!(found(wanted, &route).len(), 1, "{wanted}");
+        }
+        let columns = [piece("10", (0, 0)), piece("0", (300, 0))];
+        assert_eq!(found("100", &columns), []);
+        assert_eq!(found("10 0", &columns).len(), 1);
+        // Nor of what could be there.
+        let steps = [
+            &[('2', 1.0)][..],
+            &[('8', 0.6), ('0', 0.4)],
+            &[(' ', 1.0)],
+            &[('0', 1.0)],
+        ];
+        assert_eq!(found("200", &[unsure(&steps)]), []);
+        assert_eq!(found("20 0", &[unsure(&steps)]).len(), 1);
     }
 
     #[test]
