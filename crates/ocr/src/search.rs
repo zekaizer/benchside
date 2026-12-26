@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use crate::Area;
-use crate::models::UNLIKELY;
+use crate::models::{UNLIKELY, hangul};
 use crate::page::{Letter, Piece, rows, text};
 
 /// A text to look for.
@@ -89,9 +89,9 @@ impl Wanted {
         })
     }
 
-    /// Whether [`crate::Script::Any`] is needed to find it.
+    /// Whether [`crate::Script::Korean`] is needed to find it.
     pub fn korean(&self) -> bool {
-        self.text.chars().any(crate::models::hangul)
+        self.text.chars().any(hangul)
     }
 
     /// Whether `read` is the same letter by letter, without the spaces.
@@ -101,12 +101,16 @@ impl Wanted {
 
     /// Where it is in a row, from the top to the bottom.
     pub fn find(&self, pieces: &[Piece]) -> Vec<Found> {
+        // Korean only beside Korean: an icon or a Latin letter is a bit like a syllable.
+        let can_be_in =
+            |piece: &Piece| !self.korean() || piece.letters.iter().any(|l| hangul(l.letter));
         let mut found = Vec::new();
         for row in rows(pieces) {
             let line = text(&row);
             let read = self.find_in(&row, &line);
             for piece in row {
-                if !read.iter().any(|f| f.area.touches(&piece.area))
+                if can_be_in(piece)
+                    && !read.iter().any(|f| f.area.touches(&piece.area))
                     && let Some(place) = self.likely_in(piece)
                 {
                     found.push(piece.between(place, &line));
@@ -560,6 +564,13 @@ mod tests {
             &[(' ', 0.76), ('_', 0.23)],
         ];
         assert_eq!(found("USB", &[unsure(&line)]).len(), 1);
+    }
+
+    #[test]
+    fn korean_is_likely_only_where_korean_was_read() {
+        let zero = &[('0', 0.9), ('이', 0.1)][..];
+        assert_eq!(found("이", &[unsure(&[zero])]), []);
+        assert_eq!(found("이", &[unsure(&[zero, &[('름', 1.0)]])]).len(), 1);
     }
 
     #[test]

@@ -91,7 +91,7 @@ pub fn run(command: Command, wanted: Option<&str>) -> Result<Done, String> {
         } => {
             let begun = Instant::now();
             let models = reading::open(match text.korean() {
-                true => Script::Any,
+                true => Script::Korean,
                 false => Script::Latin,
             })?;
             tell(&mut owner, opened_in(begun.elapsed(), true, text.korean()));
