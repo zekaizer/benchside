@@ -84,24 +84,26 @@ device is in use. A restart of Windows that is still needed is said there too.
 **Menus** hold what is done in one or two clicks: Send, Mouse, Sound, View,
 More. Send has the combinations that the system of this computer may keep for
 itself, the three lock keys, and a field for text. Until such a text is typed or
-stopped, the target gets no mouse and no other keys, because one in between would
-change what the rest of the text does. A lock key is marked while it is on
-at the target, and the menu stays open behind it to show that. While one is open, the target gets no mouse and no keys, so that the click
-that closes it does nothing there. It closes by itself after a combination of keys,
-after a text was typed to its end and after another way for the mouse to move, because
-the target is used next. The field for text is empty then: it may have had a password. A
-key that is still down from before is not the target's until it is pressed anew. The sound is off until it is turned on in its
-menu, and is not received before that. More has the
-other devices that are attached, if there are any: a click closes the one in use
-and opens that one. They are listed when the menu is opened. On Windows More also gives the device back to
-Windows, or sets it up again. It ends with About, a card in the
-middle of the window with the version, the build and the licence, and a button to copy
-the version. While it is
-open the target gets no keys and clicks. **The panel** holds what is changed
-while looking at the picture, or read for longer. It is beside the picture, 280
-wide, and its button opens and closes it. It has two tabs, the picture settings
-and the basic diagnostics, and opens with the one it had last. Without a picture
-only the diagnostics can be chosen.
+stopped, the target gets no mouse and no other keys, because one in between
+would change what the rest of the text does. A lock key is marked while it is on
+at the target, and the menu stays open behind it to show that. While one is
+open, the target gets no mouse and no keys, so that the click that closes it
+does nothing there. For 0.3 seconds more it gets no click where the menu was, as
+that is the second one of a double click. It closes by itself after a
+combination of keys, after a text was typed to its end and after another way for
+the mouse to move, because the target is used next. The field for text is empty
+then: it may have had a password. A key that is still down from before is not
+the target's until it is pressed anew. The sound is off until it is turned on in
+its menu, and is not received before that. More has the other devices that are
+attached, if there are any: a click closes the one in use and opens that one.
+They are listed when the menu is opened. On Windows More also gives the device
+back to Windows, or sets it up again. It ends with About, a card in the middle
+of the window with the version, the build and the licence, and a button to copy
+the version. While it is open the target gets no keys and clicks. **The panel**
+holds what is changed while looking at the picture, or read for longer. It is
+beside the picture, 280 wide, and its button opens and closes it. It has two
+tabs, the picture settings and the basic diagnostics, and opens with the one it
+had last. Without a picture only the diagnostics can be chosen.
 
 The picture settings are those of the device: brightness, contrast, saturation, hue,
 sharpness, and the processing of the edges of colours. Two buttons set all of them:

@@ -22,6 +22,9 @@ use crate::gate::Gate;
 pub const GIVE_BACK: GiveBack = GiveBack::on(cfg!(target_os = "macos"));
 /// A press so soon after the window got the focus is the click that gave it.
 const ACTIVATING: Duration = Duration::from_millis(200);
+/// A press so soon after a menu closed, where it was, is still for the menu: as the
+/// second one of a double click on what closed it.
+const CLOSING: Duration = Duration::from_millis(300);
 /// Points of smooth scrolling per notch of a wheel.
 const POINTS_PER_NOTCH: f32 = 50.0;
 
@@ -65,6 +68,8 @@ pub struct Controls {
     active: bool,
     /// When it got the focus.
     activated: Option<Instant>,
+    /// The last menu or card that closed, and when.
+    closed: Option<(Instant, Front)>,
     pointer: Option<Pos2>,
     /// How far the pointer is across the room of the picture, 0 to 1.
     focus: Vec2,
@@ -110,9 +115,14 @@ impl Front {
     }
 
     fn covers(&self, at: Pos2) -> bool {
+        self.open || self.has(at)
+    }
+
+    /// Something of the window is there.
+    fn has(&self, at: Pos2) -> bool {
         // No layer of the window is moved by a transformation.
         let layer = self.areas.layer_id_at(at, &Default::default());
-        self.open || layer.is_some_and(|l| l.order != Order::Background)
+        layer.is_some_and(|l| l.order != Order::Background)
     }
 }
 
@@ -157,6 +167,7 @@ impl Controls {
             target: None,
             active: false,
             activated: None,
+            closed: None,
             pointer: None,
             focus: Vec2::splat(0.5),
             keys: Vec::new(),
@@ -203,7 +214,10 @@ impl Controls {
                 }
             });
         }
-        self.front = Front::of(ctx);
+        let before = std::mem::replace(&mut self.front, Front::of(ctx));
+        if before.open && !self.front.open {
+            self.closed = Some((Instant::now(), before));
+        }
         self.left = 0;
     }
 
@@ -427,12 +441,14 @@ impl Controls {
             } => {
                 self.pointer = Some(*pos);
                 let activates = self.activated.is_some_and(|at| at.elapsed() < ACTIVATING);
+                let closed = self.closed.as_ref();
+                let late = closed.is_some_and(|(at, f)| at.elapsed() < CLOSING && f.has(*pos));
                 let over = over(*pos);
                 if *pressed {
                     self.pressed = over;
                 }
                 let place = place(picture, *pos);
-                self.button(button(*b), *pressed, over && !activates, place)
+                self.button(button(*b), *pressed, over && !activates && !late, place)
             }
             Event::MouseMoved(by) if locked => {
                 self.rest += *by;
@@ -1103,6 +1119,65 @@ mod tests {
             output.textures_delta.clear();
             assert_eq!(ctx.zoom_factor(), 1.0, "{shortcut:?}");
         }
+    }
+
+    /// A menu over the picture closes in a click on a button of it, and `ago` later
+    /// that place is pressed again. Returns what became of the press.
+    fn press_after_closing(mode: Mode, ago: Duration) -> (Vec<Button>, Mode) {
+        let ctx = Context::default();
+        let mut w = Window::new(mode);
+        let id = Id::unique("menu");
+        Popup::open_id(&ctx, id);
+        let mut at = Pos2::ZERO;
+        let mut frame = |w: &mut Window, events: Vec<Event>| {
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+                events,
+                ..Default::default()
+            };
+            w.0.take(&ctx, &mut raw, false);
+            let mut output = ctx.run_ui(raw, |ui| {
+                Popup::new(id, ui.ctx().clone(), pos2(150.0, 80.0), ui.layer_id())
+                    .open_memory(None)
+                    .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        let button = ui.button("Win");
+                        at = button.rect.center();
+                        if button.clicked() {
+                            ui.close();
+                        }
+                    });
+                w.0.look(ui.ctx());
+            });
+            output.textures_delta.clear();
+            at
+        };
+        frame(&mut w, vec![]);
+        let at = frame(&mut w, vec![]);
+        assert!(PICTURE.contains(at));
+        for pressed in [true, false] {
+            frame(&mut w, vec![click(at, pressed)]);
+        }
+        // For egui the menu is there until it was not drawn twice.
+        for _ in 0..2 {
+            frame(&mut w, vec![]);
+        }
+        let (closed, _) = w.0.closed.as_mut().expect("the menu closed");
+        *closed = Instant::now().checked_sub(ago).unwrap();
+        frame(&mut w, vec![click(at, true)]);
+        (w.0.buttons.clone(), w.0.mode())
+    }
+
+    #[test]
+    fn the_second_click_on_a_button_that_closed_the_menu_is_not_the_targets() {
+        let free = Mode::Relative { locked: false };
+        for mode in [Mode::Absolute, free] {
+            assert_eq!(press_after_closing(mode, Duration::ZERO), (vec![], mode));
+        }
+        let pressed = (vec![Button::Left], Mode::Absolute);
+        assert_eq!(press_after_closing(Mode::Absolute, CLOSING), pressed);
+        let locked = (vec![], Mode::Relative { locked: true });
+        assert_eq!(press_after_closing(free, CLOSING), locked);
     }
 
     #[test]
