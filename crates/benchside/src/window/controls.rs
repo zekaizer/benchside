@@ -417,7 +417,9 @@ impl Controls {
         match held {
             Some(i) if !down => drop(self.buttons.remove(i)),
             None if down && (locked || over) => self.buttons.push(button),
-            _ if locked => return Outcome::target([]),
+            _ if locked && down => return Outcome::target([]),
+            // egui saw this button go down, such as in the click that locks. The
+            // bar and its handle stay away as long as one is down.
             _ => return Outcome::egui(),
         }
         let click = Action::Button { button, down };
@@ -775,6 +777,29 @@ mod tests {
         assert_eq!(w.actions([key(give_back, true)]), []);
         assert_eq!(w.actions([key(give_back, false)]), [pressed(0x04, false)]);
         assert_eq!(w.0.mode(), Mode::Relative { locked: false });
+    }
+
+    #[test]
+    fn no_button_is_down_for_the_window_after_the_click_that_locks() {
+        let ctx = Context::default();
+        let mut w = Window::new(Mode::Relative { locked: false });
+        let mut down = |event| {
+            let mut raw = RawInput {
+                events: vec![event],
+                ..Default::default()
+            };
+            w.0.take(&ctx, &mut raw);
+            ctx.run_ui(raw, |_| {}).textures_delta.clear();
+            ctx.input(|i| i.pointer.any_down())
+        };
+        assert!(!down(Event::PointerMoved(INSIDE)));
+        assert!(down(click(INSIDE, true)));
+        assert!(!down(click(INSIDE, false)));
+        // The target's.
+        for pressed in [true, false] {
+            assert!(!down(click(INSIDE, pressed)));
+        }
+        assert_eq!(w.0.mode(), Mode::Relative { locked: true });
     }
 
     #[test]
