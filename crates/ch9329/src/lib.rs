@@ -173,12 +173,15 @@ impl<T: Transport> Chip<T> {
                 Taken::Damaged => self.counters.damaged += 1,
                 Taken::Incomplete => {
                     let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
+                    let before = self.received.len();
+                    // Also with no time left: the answer can have come while the
+                    // program did not run.
+                    self.transport.receive(&mut self.received, left)?;
+                    if left.is_zero() && self.received.len() == before {
                         self.counters.unanswered += 1;
                         self.leftovers = true;
                         return Err(Error::NoAnswer);
                     }
-                    self.transport.receive(&mut self.received, left)?;
                 }
             }
         }
@@ -279,6 +282,29 @@ mod tests {
         assert!(started.elapsed() >= ANSWER_TIMEOUT);
         assert!(chip.send(key()).is_ok(), "the next one is not affected");
         assert_eq!(chip.counters().unanswered, 1);
+    }
+
+    #[test]
+    fn an_answer_that_came_while_the_program_was_held_up_counts() {
+        /// Gives an answer in two parts and holds the program up between them.
+        struct HeldUp(Vec<u8>);
+        impl Transport for HeldUp {
+            fn send(&mut self, sent: &[u8]) -> io::Result<()> {
+                if sent != END_OF_ANY {
+                    self.0 = frame::encode(sent[3] | ANSWER, &[0]);
+                }
+                Ok(())
+            }
+            fn receive(&mut self, received: &mut Vec<u8>, timeout: Duration) -> io::Result<()> {
+                let first_part = received.is_empty() && !self.0.is_empty();
+                received.extend(self.0.drain(..self.0.len().min(4)));
+                std::thread::sleep(if first_part { ANSWER_TIMEOUT } else { timeout });
+                Ok(())
+            }
+        }
+        let mut chip = Chip::new(HeldUp(Vec::new()));
+        let sent = chip.send(key());
+        assert!(sent.is_ok(), "{sent:?}");
     }
 
     #[test]
