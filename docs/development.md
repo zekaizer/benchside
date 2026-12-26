@@ -56,6 +56,9 @@ After a push to `main` that changes more than documents, or started by hand, the
 workflow only builds. The archives are then in the run, under Artifacts, with the
 first seven digits of the commit in place of the version.
 
+The workflow names the version of Rust, in `RUST`, and the commit of each action, so
+that a release does not change with them. Raise them there.
+
 ## Documents
 
 | Document | Holds |
