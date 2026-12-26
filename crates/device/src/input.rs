@@ -435,10 +435,15 @@ impl Worker {
                     (requests, switch) = self.queued(first);
                     for request in requests {
                         let (result, lost) = self.perform(chip, held, &request);
-                        request.answer(&result);
-                        if request.actions.iter().any(is_lock) {
-                            ask_at = ask_at.min(Instant::now() + LOCK_SHOWS);
+                        if request.actions.iter().any(is_lock) && lost.is_none() {
+                            // Answered with the new light known: a text or a
+                            // question for the state that comes next needs it.
+                            thread::sleep(LOCK_SHOWS);
+                            if self.ask(chip).is_err() {
+                                ask_at = Instant::now();
+                            }
                         }
+                        request.answer(&result);
                         if held.unsure || held.owes_caps_lock() {
                             ask_at = ask_at.min(Instant::now() + TELL_AGAIN);
                         }
