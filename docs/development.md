@@ -24,6 +24,14 @@ empty or has words with commas between them for what is wrong with the device, s
 `no-signal,unseen`; `crates/device/src/pretend.rs` lists them. Released programs do
 not have this feature.
 
+`tools/window.py` opens the window that way on a Linux display that nobody sees, clicks and
+types in it, runs commands and saves pictures. It needs [uv](https://docs.astral.sh/uv/),
+Xvfb and Mesa's software Vulkan driver. This opens the Send menu:
+
+```sh
+tools/window.py /tmp/window click:740,20 shot:send
+```
+
 | Crate | Holds |
 |---|---|
 | `benchside` | The window, `serve` and the command line |
