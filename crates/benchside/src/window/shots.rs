@@ -227,7 +227,6 @@ mod tests {
         let place = std::env::temp_dir().join(name);
         let directory = place.join("Benchside");
         let (mut publisher, picture) = device::picture::channel(16, 8);
-        publisher.publish(&mut vec![128; 16 * 8 * 2]);
         let area = Area {
             x: 4,
             y: 0,
@@ -236,6 +235,8 @@ mod tests {
         };
         let mut files = Vec::new();
         for _ in 0..2 {
+            // One that is a second old is not saved.
+            publisher.publish(&mut vec![128; 16 * 8 * 2]);
             let mut shots = Shots::new(Some(directory.clone()), Arc::new(|| {}));
             shots.save(picture.clone(), area, Some("A1"));
             let News::Saved(file) = wait(&mut shots) else {
