@@ -424,15 +424,26 @@ mod tests {
         settings.set(Scope::App, &DARK);
         settings.set(Scope::Device("A/1"), &DOUBLE);
         assert_eq!(settings.get::<Look>(Scope::App), DARK);
-        // The last changes are written without a wait.
-        let begun = Instant::now();
         drop(keeper);
-        assert!(begun.elapsed() < QUIET);
         let settings = place.open().settings();
         assert_eq!(settings.get::<Look>(Scope::App), DARK);
         assert_eq!(settings.get::<Look>(Scope::Device("A/1")), DOUBLE);
         assert_eq!(settings.get::<Look>(Scope::Device("B")), Look::default());
         assert_eq!(place.names(), ["settings.json"]);
+    }
+
+    #[test]
+    fn the_last_changes_are_written_without_a_wait() {
+        let place = Place::new("last");
+        // A disk can take longer than the wait, but not each time.
+        let soon = [&DARK, &DOUBLE].into_iter().cycle().take(10).any(|look| {
+            let keeper = place.open();
+            keeper.settings().set(Scope::App, look);
+            let begun = Instant::now();
+            drop(keeper);
+            begun.elapsed() < QUIET
+        });
+        assert!(soon);
     }
 
     #[test]

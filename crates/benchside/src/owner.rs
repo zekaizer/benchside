@@ -556,17 +556,22 @@ mod tests {
     fn a_frame_from_before_an_input_is_not_taken_for_one_behind_it() {
         let (mut publisher, picture) = device::picture::channel(2, 2);
         publisher.publish(&mut vec![16; 8]);
+        assert_eq!(newest(&picture, None).unwrap().data[0], 16);
         let from = Instant::now() + Duration::from_millis(50);
-        let later = std::thread::spawn(move || {
-            for luma in [17, 18] {
-                thread::sleep(Duration::from_millis(40));
+        let seen = picture.clone();
+        // Ends with the first frame behind `from`.
+        let later = thread::spawn(move || {
+            let mut luma = 16;
+            while seen.wait_newer(0, STALE).unwrap().done_at < from {
+                thread::sleep(Duration::from_millis(10));
+                luma += 1;
                 publisher.publish(&mut vec![luma; 8]);
             }
-            publisher
+            (publisher, luma)
         });
-        assert_eq!(newest(&picture, None).unwrap().data[0], 16);
-        assert_eq!(newest(&picture, Some(from)).unwrap().data[0], 18);
-        let _publisher = later.join().unwrap();
+        let behind = newest(&picture, Some(from)).unwrap().data[0];
+        let (_publisher, last) = later.join().unwrap();
+        assert_eq!(behind, last);
         // The video has stopped.
         let never = Instant::now() + Duration::from_millis(10);
         assert!(newest(&picture, Some(never)).is_err());
