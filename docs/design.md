@@ -116,7 +116,8 @@ and goes again, because the picture is of use without the input. On a Mac the pl
 the menu bar above the window counts as the top edge, and the menu bar itself does not
 come, because it would cover this one. How to get the bar back is
 said over the picture for 4 seconds when fullscreen starts, and in the tooltip of the
-Fullscreen button.
+Fullscreen button. How to get the mouse back is said there in the same way when it is
+locked, also with a hidden bar.
 
 **A hidden bar** is for a window that is only the picture. "Hide this bar" in the
 View menu turns it on and off. While the pointer is within 40 of the top, a
