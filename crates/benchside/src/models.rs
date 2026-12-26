@@ -101,7 +101,7 @@ fn install(
 ) -> Result<(), String> {
     for file in files {
         let path = folder.join(file.name);
-        if fs::read(&path).is_ok_and(|bytes| is(&bytes, file)) {
+        if files::as_user(|| fs::read(&path)).is_ok_and(|bytes| is(&bytes, file)) {
             continue;
         }
         let bytes = get(file)?;
@@ -111,7 +111,8 @@ fn install(
                 file.name
             ));
         }
-        write(&path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        let written = files::as_user(|| write(&path, &bytes));
+        written.map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     }
     Ok(())
 }
@@ -119,10 +120,10 @@ fn install(
 /// All of it or nothing.
 fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(folder) = path.parent() {
-        files::create_directory(folder)?;
+        fs::create_dir_all(folder)?;
     }
     let new = path.with_added_extension(format!("{}.new", std::process::id()));
-    let written = files::create_new(&new)
+    let written = fs::File::create_new(&new)
         .and_then(|mut file| file.write_all(bytes))
         .and_then(|()| fs::rename(&new, path));
     if written.is_err() {
@@ -187,7 +188,7 @@ fn download(file: &File) -> Result<Vec<u8>, String> {
 fn remove(files: &[File], folder: &Path) -> Result<(), String> {
     for file in files {
         let path = folder.join(file.name);
-        match fs::remove_file(&path) {
+        match files::as_user(|| fs::remove_file(&path)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => {
                 return Err(format!("cannot delete {}: {e}", path.display()));
             }
@@ -195,7 +196,7 @@ fn remove(files: &[File], folder: &Path) -> Result<(), String> {
         }
     }
     // It stays if something else is in it.
-    let _ = fs::remove_dir(folder);
+    let _ = files::as_user(|| fs::remove_dir(folder));
     Ok(())
 }
 

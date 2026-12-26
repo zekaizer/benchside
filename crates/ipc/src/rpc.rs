@@ -115,6 +115,8 @@ fn carry_out(request: Request, owner: &dyn Owner, gone: Gone) -> Result<Value, S
 pub enum Error {
     /// The owner is another version, this one.
     Version(String),
+    /// The owner with this process does not answer.
+    Silent { process: u32 },
     /// The owner could not do it, and why.
     Failed(String),
     /// The connection broke, or what came over it makes no sense.
@@ -128,6 +130,9 @@ impl fmt::Display for Error {
                 f,
                 "the running Benchside is version {theirs}, this one is {VERSION}"
             ),
+            Error::Silent { process } => {
+                write!(f, "the Benchside with process {process} does not answer")
+            }
             Error::Failed(why) => write!(f, "{why}"),
             Error::Connection(e) => write!(f, "lost the running Benchside: {e}"),
         }

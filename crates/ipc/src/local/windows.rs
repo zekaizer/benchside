@@ -83,20 +83,35 @@ impl Place {
         })
     }
 
-    pub fn connect_all(&self) -> io::Result<Vec<Stream>> {
-        let mut names = std::fs::read_dir(PIPES)?
-            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
-            .collect::<io::Result<Vec<_>>>()?;
-        names.retain(|n| {
-            let number = n.strip_prefix(&self.prefix);
-            number.is_some_and(|n| n.parse::<u32>().is_ok())
-        });
-        names.sort();
-        // One that cannot be opened has just ended or is of another user.
-        Ok(names
-            .iter()
-            .filter_map(|n| connect(&format!("{PIPES}{n}"), &self.user).ok())
-            .collect())
+    /// Also those of other users: they cannot be opened.
+    pub fn owners(&self) -> io::Result<Vec<Address>> {
+        let mut owners = Vec::new();
+        for entry in std::fs::read_dir(PIPES)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            let number = name.strip_prefix(&self.prefix);
+            if let Some(process) = number.and_then(|n| n.parse().ok()) {
+                owners.push(Address {
+                    process,
+                    path: format!("{PIPES}{name}"),
+                    user: self.user.clone(),
+                });
+            }
+        }
+        Ok(owners)
+    }
+}
+
+/// Where the owner with this process listens.
+pub struct Address {
+    pub process: u32,
+    path: String,
+    user: User,
+}
+
+impl Address {
+    /// `TimedOut` if the owner is there and takes nobody.
+    pub fn connect(&self) -> io::Result<Stream> {
+        connect(&self.path, &self.user)
     }
 }
 
@@ -119,7 +134,10 @@ fn connect(path: &str, user: &User) -> io::Result<Stream> {
     let pipe = match open() {
         Err(e) if busy(&e) => {
             unsafe { WaitNamedPipeW(wide(path).as_ptr(), BUSY_MS) };
-            open()?
+            open().map_err(|e| match busy(&e) {
+                true => io::ErrorKind::TimedOut.into(),
+                false => e,
+            })?
         }
         opened => opened?,
     };

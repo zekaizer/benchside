@@ -237,45 +237,72 @@ fn settings(picture: &Picture) -> String {
     )
 }
 
-/// The running owners of this version, and what is wrong with the others.
-fn owners() -> Result<(Vec<Client<Stream>>, Vec<ipc::Error>), String> {
-    let streams = ipc::local::owners().map_err(|e| format!("cannot look for Benchside: {e}"))?;
+/// The running owners of this version, and what is wrong with the others. Only
+/// as far as the one of the `wanted` device, if that answers.
+fn owners(wanted: Option<&str>) -> Result<(Vec<Client<Stream>>, Vec<ipc::Error>), String> {
+    let answers = ipc::local::owners().map_err(|e| format!("cannot look for Benchside: {e}"))?;
     let (mut clients, mut errors) = (Vec::new(), Vec::new());
-    for stream in streams {
-        match Client::new(stream) {
-            Ok(client) => clients.push(client),
+    for answer in answers {
+        match answer {
+            Ok(client) => {
+                let found = wanted.is_some() && serial(client.about()) == wanted;
+                clients.push(client);
+                if found {
+                    break;
+                }
+            }
             Err(e) => errors.push(e),
         }
     }
+    clients.sort_by_key(|c| c.about().pid);
     Ok((clients, errors))
 }
 
 fn find(wanted: Option<&str>) -> Result<Client<Stream>, String> {
-    let (mut clients, errors) = owners()?;
+    let (mut clients, errors) = owners(wanted)?;
     let abouts: Vec<&About> = clients.iter().map(Client::about).collect();
-    match choose(&abouts, wanted) {
-        Ok(i) => Ok(clients.swap_remove(i)),
-        Err(why) => Err(errors.first().map_or(why, ToString::to_string)),
-    }
+    let chosen = choose(&abouts, &errors, wanted)?;
+    Ok(clients.swap_remove(chosen))
 }
 
-/// Which of the `running` owners to use. Never one of several by itself.
-fn choose(running: &[&About], wanted: Option<&str>) -> Result<usize, String> {
-    let serial = |a: &About| a.device.as_ref().and_then(|d| d.serial.clone());
-    let fits = |a: &About| wanted.is_none() || serial(a).as_deref() == wanted;
+/// Which of the `running` owners to use. Never one of several by itself, also
+/// if the `others` cannot be used.
+fn choose(
+    running: &[&About],
+    others: &[ipc::Error],
+    wanted: Option<&str>,
+) -> Result<usize, String> {
+    let fits = |a: &About| wanted.is_none() || serial(a) == wanted;
     let found: Vec<usize> = (0..running.len()).filter(|&i| fits(running[i])).collect();
-    match (found[..].as_ref(), wanted) {
-        ([one], _) => Ok(*one),
-        ([], Some(serial)) => Err(format!("no running Benchside uses {serial}")),
-        ([], None) => Err("Benchside is not running: open it, or start `benchside serve`".into()),
-        (several, _) => {
-            let names: Vec<String> = several.iter().map(|&i| name(running[i])).collect();
+    match (&found[..], others, wanted) {
+        ([one], [], _) | ([one], _, Some(_)) => Ok(*one),
+        ([], [first, ..], _) => Err(first.to_string()),
+        ([], [], Some(serial)) => Err(format!("no running Benchside uses {serial}")),
+        ([], [], None) => {
+            Err("Benchside is not running: open it, or start `benchside serve`".into())
+        }
+        (several, others, _) => {
+            let names = several.iter().map(|&i| name(running[i]));
+            let names: Vec<String> = names.chain(others.iter().map(of_no_use)).collect();
             let names = names.join(", ");
             Err(format!(
                 "several are running: {names}. Name one with --device."
             ))
         }
     }
+}
+
+/// In a list of owners.
+fn of_no_use(owner: &ipc::Error) -> String {
+    match owner {
+        ipc::Error::Version(version) => format!("one of version {version}"),
+        ipc::Error::Silent { process } => format!("process {process} (does not answer)"),
+        ipc::Error::Failed(_) | ipc::Error::Connection(_) => format!("one that failed ({owner})"),
+    }
+}
+
+fn serial(owner: &About) -> Option<&str> {
+    owner.device.as_ref()?.serial.as_deref()
 }
 
 /// Its device in words.
@@ -290,7 +317,7 @@ fn name(owner: &About) -> String {
 }
 
 fn devices(json: bool) -> Result<(), String> {
-    let (clients, errors) = owners()?;
+    let (clients, errors) = owners(None)?;
     for e in errors {
         eprintln!("benchside: {e}");
     }
@@ -715,12 +742,33 @@ mod tests {
     #[test]
     fn the_only_owner_is_used_and_never_one_of_several() {
         let (a, b, waiting) = (about(Some("1")), about(Some("2")), about(None));
-        assert_eq!(choose(&[&a], None), Ok(0));
-        assert_eq!(choose(&[&waiting], None), Ok(0));
-        assert_eq!(choose(&[&a, &b], Some("2")), Ok(1));
-        assert!(choose(&[&a, &b], None).unwrap_err().contains("--device"));
-        assert!(choose(&[&a], Some("3")).is_err());
-        assert!(choose(&[], None).is_err());
+        assert_eq!(choose(&[&a], &[], None), Ok(0));
+        assert_eq!(choose(&[&waiting], &[], None), Ok(0));
+        assert_eq!(choose(&[&a, &b], &[], Some("2")), Ok(1));
+        let several = choose(&[&a, &b], &[], None).unwrap_err();
+        assert!(several.contains("--device"));
+        assert!(choose(&[&a], &[], Some("3")).is_err());
+        assert!(choose(&[], &[], None).is_err());
+    }
+
+    #[test]
+    fn an_owner_that_cannot_be_used_counts_as_one_of_several() {
+        let a = about(Some("1"));
+        let others = [
+            ipc::Error::Silent { process: 77 },
+            ipc::Error::Version("0.0.9".into()),
+        ];
+        assert_eq!(choose(&[&a], &others, Some("1")), Ok(0));
+        assert_eq!(
+            choose(&[&a], &others, None).unwrap_err(),
+            "several are running: 1 (USB 01-2), process 77 (does not answer), one of version \
+             0.0.9. Name one with --device."
+        );
+        // Why the only one is of no use.
+        for wanted in [None, Some("1")] {
+            let why = choose(&[], &others[..1], wanted).unwrap_err();
+            assert_eq!(why, "the Benchside with process 77 does not answer");
+        }
     }
 
     #[test]

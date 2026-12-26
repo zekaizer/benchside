@@ -1,5 +1,6 @@
 //! Saves the target's picture as a file, or copies it to the clipboard.
 
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -143,25 +144,25 @@ fn save(
     let directory = directory.ok_or("there is no folder for pictures")?;
     let png = cut(picture, area)?.png();
     let png = png.map_err(|e| e.to_string())?;
-    write(directory, name, &png)
+    files::as_user(|| write(directory, name, &png))
         .map_err(|e| format!("cannot write to {}: {e}", directory.display()))
 }
 
 /// To `name`, or with a number behind it if that is there.
 fn write(directory: &Path, name: &str, png: &[u8]) -> io::Result<PathBuf> {
-    files::create_directory(directory)?;
+    fs::create_dir_all(directory)?;
     let mut number = 1;
     loop {
         let path = directory.join(match number {
             1 => format!("{name}.png"),
             n => format!("{name}-{n}.png"),
         });
-        match files::create_new(&path) {
+        match File::create_new(&path) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => number += 1,
             file => {
                 let written = file?.write_all(png);
                 if written.is_err() {
-                    let _ = std::fs::remove_file(&path);
+                    let _ = fs::remove_file(&path);
                 }
                 return written.map(|()| path);
             }
@@ -240,7 +241,7 @@ mod tests {
             let News::Saved(file) = wait(&mut shots) else {
                 panic!("not saved");
             };
-            let image = Image::from_png(&std::fs::read(&file).unwrap()).unwrap();
+            let image = Image::from_png(&fs::read(&file).unwrap()).unwrap();
             assert_eq!(image.size(), (8, 8));
             assert_eq!(file.parent(), Some(&*directory));
             files.push(file);
@@ -248,7 +249,7 @@ mod tests {
             assert_eq!(shots.news(later), None, "it goes by itself");
         }
         assert_ne!(files[0], files[1]);
-        std::fs::remove_dir_all(place).unwrap();
+        fs::remove_dir_all(place).unwrap();
     }
 
     #[test]

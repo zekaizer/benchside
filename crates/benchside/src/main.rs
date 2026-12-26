@@ -26,6 +26,7 @@ use std::time::Instant;
 use args::{Cli, Command};
 use clap::Parser;
 use client::Done;
+use diag::events::{Log, Recorder, Sink};
 
 /// The build, as `build.rs` names it.
 const BUILD: &str = env!("BENCHSIDE_BUILD");
@@ -45,11 +46,12 @@ fn main() -> ExitCode {
         None => {
             #[cfg(windows)]
             console::close_own();
-            let closed = window::run(wanted, record());
+            let (log, sink) = record();
+            let closed = window::run(wanted, log, sink);
             closed.map_err(|e| format!("cannot open a window: {e}"))
         }
         Some(Command::Serve) => {
-            record();
+            let (_, _sink) = record();
             serve::run(wanted)
         }
         Some(Command::Ocr { change }) => models::carry_out(change),
@@ -71,17 +73,18 @@ fn main() -> ExitCode {
     }
 }
 
-/// Keep the events of this process, and print them.
-fn record() -> diag::events::Log {
-    let recorder = diag::events::Recorder::new(
+/// Keep the events of this process, and print them as long as the sink is there.
+fn record() -> (Log, Sink) {
+    let sink = Sink::new(std::io::stderr());
+    let recorder = Recorder::new(
         Instant::now(),
         tracing::Level::INFO,
         FIRST_EVENTS,
         RECENT_EVENTS,
-        Some(Box::new(std::io::stderr())),
+        Some(&sink),
     );
     let log = recorder.log();
     tracing::subscriber::set_global_default(recorder).expect("set once");
     tracing::info!(target: "app", build = BUILD, "started");
-    log
+    (log, sink)
 }
