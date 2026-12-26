@@ -26,6 +26,10 @@ pub use keys::{Chord, names as key_names};
 /// The longest wait for the first sign of what an input does.
 const REACTS: Duration = Duration::from_secs(3);
 
+/// Those of other users are not seen.
+const NONE_RUNNING: &str =
+    "no Benchside of this user is running: open it, or start `benchside serve`";
+
 /// How a command ended.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Done {
@@ -303,9 +307,7 @@ fn choose(
         ([one], [], _) | ([one], _, Some(_)) => Ok(*one),
         ([], [first, ..], _) => Err(first.to_string()),
         ([], [], Some(serial)) => Err(format!("no running Benchside uses {serial}")),
-        ([], [], None) => {
-            Err("no Benchside of this user is running: open it, or start `benchside serve`".into())
-        }
+        ([], [], None) => Err(NONE_RUNNING.into()),
         (several, _, Some(serial)) => {
             let processes = several.iter().map(|&i| running[i].pid);
             let processes: Vec<String> = processes.map(|p| format!("process {p}")).collect();
@@ -353,12 +355,20 @@ fn name(owner: &About) -> String {
     }
 }
 
+/// Lines about what the list of the `running` owners does not have.
+fn missing(running: &[&About], others: &[ipc::Error]) -> Vec<String> {
+    if running.is_empty() && others.is_empty() {
+        return vec![NONE_RUNNING.into()];
+    }
+    others.iter().map(|e| format!("benchside: {e}")).collect()
+}
+
 fn devices(json: bool) -> Result<(), String> {
     let (clients, errors) = owners(None)?;
-    for e in errors {
-        eprintln!("benchside: {e}");
-    }
     let abouts: Vec<&About> = clients.iter().map(Client::about).collect();
+    for line in missing(&abouts, &errors) {
+        eprintln!("{line}");
+    }
     if json {
         return print_line(&json!(abouts).to_string());
     }
@@ -899,6 +909,19 @@ mod tests {
             let why = choose(&[], &others[..1], wanted).unwrap_err();
             assert_eq!(why, "the Benchside with process 77 does not answer");
         }
+    }
+
+    #[test]
+    fn a_list_without_devices_says_why() {
+        let hangs = [ipc::Error::Silent { process: 77 }];
+        let why = "benchside: the Benchside with process 77 does not answer";
+        assert_eq!(missing(&[], &hangs), [why]);
+        assert_eq!(missing(&[&about(None)], &hangs), [why]);
+        assert_eq!(missing(&[&about(None)], &[]), [""; 0]);
+        assert_eq!(
+            missing(&[], &[]),
+            ["no Benchside of this user is running: open it, or start `benchside serve`"]
+        );
     }
 
     #[test]
