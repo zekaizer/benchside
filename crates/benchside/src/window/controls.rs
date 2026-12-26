@@ -77,6 +77,9 @@ pub struct Controls {
     front: Front,
     /// The last press was on the picture, and the main window was not drawn since.
     pressed: bool,
+    /// How many events of the last input egui did not get, as the window was not
+    /// drawn. The next input starts with them.
+    left: usize,
 }
 
 /// What is in front of the picture. Kept from the last frame of the main window,
@@ -156,6 +159,7 @@ impl Controls {
             rest: Vec2::ZERO,
             front: Front::default(),
             pressed: false,
+            left: 0,
         }
     }
 
@@ -192,6 +196,7 @@ impl Controls {
             });
         }
         self.front = Front::of(ctx);
+        self.left = 0;
     }
 
     /// For [`Placed::rect`].
@@ -268,6 +273,8 @@ impl Controls {
     /// Take the target's events out of `raw`. Those of another window than the
     /// main one are not the target's.
     pub fn take(&mut self, ctx: &Context, raw: &mut RawInput) {
+        // eframe gives them to whichever window is drawn next.
+        let left = std::mem::take(&mut self.left);
         if raw.viewport_id != ViewportId::ROOT {
             return;
         }
@@ -275,22 +282,22 @@ impl Controls {
             // Nothing is the target's, and what was is already let go of.
             self.let_go(ctx);
             self.active = raw.focused;
+            self.left = raw.events.len();
             return;
         }
         let front = std::mem::take(&mut self.front);
         let covered = |at: Pos2| front.covers(at);
         let before = self.mode;
-        let mut events = Vec::with_capacity(raw.events.len());
-        for event in raw.events.drain(..) {
+        for event in raw.events.split_off(left) {
             let typing = front.typing && !self.pressed;
             let outcome = self.event(&event, typing || front.open, covered);
             self.send(outcome.actions);
             if outcome.keep {
-                events.extend(clipboard(ctx, &event));
-                events.push(event);
+                raw.events.extend(clipboard(ctx, &event));
+                raw.events.push(event);
             }
         }
-        raw.events = events;
+        self.left = raw.events.len();
         self.front = front;
         if self.mode != before {
             lock(ctx, self.mode == Mode::Relative { locked: true });
@@ -805,7 +812,8 @@ mod tests {
                 ..Default::default()
             };
             w.0.take(&ctx, &mut raw);
-            ctx.run_ui(raw, |_| {}).textures_delta.clear();
+            let mut output = ctx.run_ui(raw, |ui| w.0.look(ui.ctx()));
+            output.textures_delta.clear();
             ctx.input(|i| i.pointer.any_down())
         };
         assert!(!down(Event::PointerMoved(INSIDE)));
@@ -1131,6 +1139,122 @@ mod tests {
             field.frame([click(at + vec2(0.0, 40.0), false)]);
             assert!(!field.types_on_the_target());
         }
+    }
+
+    /// The main window as eframe runs it. Without a pass of egui, as while the
+    /// system shows nothing of the window, the next input starts with the events
+    /// that were left of the last.
+    struct Hidden {
+        ctx: Context,
+        w: Window,
+        left: RawInput,
+    }
+
+    impl Hidden {
+        fn new(mode: Mode) -> Hidden {
+            Hidden {
+                ctx: Context::default(),
+                w: Window::new(mode),
+                left: RawInput::default(),
+            }
+        }
+
+        fn take(&mut self, viewport_id: ViewportId, events: Vec<Event>) -> RawInput {
+            let mut raw = std::mem::take(&mut self.left);
+            raw.append(RawInput {
+                viewport_id,
+                viewports: [(viewport_id, Default::default())].into_iter().collect(),
+                events,
+                ..Default::default()
+            });
+            self.w.0.take(&self.ctx, &mut raw);
+            raw
+        }
+
+        fn hidden(&mut self, events: impl Into<Vec<Event>>) {
+            self.left = self.take(ViewportId::ROOT, events.into());
+        }
+
+        /// Returns how many events egui got.
+        fn shown(&mut self, events: impl Into<Vec<Event>>) -> usize {
+            let raw = self.take(ViewportId::ROOT, events.into());
+            let got = raw.events.len();
+            let mut output = self.ctx.run_ui(raw, |ui| self.w.0.look(ui.ctx()));
+            output.textures_delta.clear();
+            got
+        }
+    }
+
+    #[test]
+    fn a_click_that_locked_the_mouse_is_not_the_targets_later() {
+        let mut window = Hidden::new(Mode::Relative { locked: false });
+        window.hidden([click(INSIDE, true)]);
+        assert_eq!(window.w.0.mode(), Mode::Relative { locked: true });
+        assert_eq!(window.shown([]), 1);
+        assert_eq!(window.w.0.buttons, []);
+    }
+
+    #[test]
+    fn a_click_does_not_lock_the_mouse_again_after_it_was_given_back() {
+        let mut window = Hidden::new(Mode::Relative { locked: false });
+        window.hidden([click(INSIDE, true), click(INSIDE, false)]);
+        window.hidden([key(Key::ControlRight, true), key(Key::ControlRight, false)]);
+        assert_eq!(window.shown([]), 2);
+        assert_eq!(window.w.0.mode(), Mode::Relative { locked: false });
+    }
+
+    #[test]
+    fn a_key_stays_down_after_the_window_was_hidden() {
+        let mut window = Hidden::new(Mode::Absolute);
+        window.hidden([Event::WindowFocused(false), Event::WindowFocused(true)]);
+        window.hidden([key(Key::A, true)]);
+        assert_eq!(window.shown([]), 2);
+        assert_eq!(window.w.0.keys, [0x04]);
+    }
+
+    #[test]
+    fn a_click_long_after_the_window_was_activated_is_the_targets() {
+        let mut window = Hidden::new(Mode::Absolute);
+        window.hidden([Event::WindowFocused(true)]);
+        window.w.0.activated = Instant::now().checked_sub(ACTIVATING);
+        window.shown([click(INSIDE, true)]);
+        assert_eq!(window.w.0.buttons, [Button::Left]);
+    }
+
+    #[test]
+    fn a_click_while_a_script_has_the_target_is_not_the_targets_later() {
+        let mut window = Hidden::new(Mode::Absolute);
+        window.w.0.gate.close(None).unwrap();
+        window.hidden([click(INSIDE, true)]);
+        window.w.0.gate.open();
+        assert_eq!(window.shown([]), 1);
+        assert_eq!(window.w.0.buttons, []);
+    }
+
+    #[test]
+    fn a_second_click_at_the_same_place_is_the_targets() {
+        let clicked = || [click(INSIDE, true), click(INSIDE, false)];
+        let mut window = Hidden::new(Mode::Absolute);
+        window.hidden(clicked());
+        window.hidden([click(INSIDE, true)]);
+        assert_eq!(window.w.0.buttons, [Button::Left]);
+        window.hidden([click(INSIDE, false)]);
+        assert_eq!(window.w.0.buttons, []);
+        window.shown([click(INSIDE, true)]);
+        assert_eq!(window.w.0.buttons, [Button::Left]);
+        // After a pass nothing is left of the last input.
+        window.shown([click(INSIDE, false)]);
+        assert_eq!(window.w.0.buttons, []);
+    }
+
+    #[test]
+    fn a_click_is_the_targets_after_another_window_got_what_was_left() {
+        let mut window = Hidden::new(Mode::Absolute);
+        window.hidden([click(INSIDE, true), click(INSIDE, false)]);
+        let another = ViewportId::from_hash_of("another");
+        assert_eq!(window.take(another, vec![]).events.len(), 2);
+        window.shown([click(INSIDE, true)]);
+        assert_eq!(window.w.0.buttons, [Button::Left]);
     }
 
     /// The picture is four times as large as its room, which is `PICTURE`.
