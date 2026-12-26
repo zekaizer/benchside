@@ -87,9 +87,11 @@ target that is set to another language than English writes something else.
 does not go off, that is an error, and nothing is typed.
 Text with a character that a US keyboard does not have is an error, and none of it is
 typed. What `key --hold` or `mouse press` holds stays down after the command, until
-`release` or until Benchside ends. A command that fails leaves nothing down that it
-pressed. If Benchside crashes or is ended with `kill -9`, a key may stay down until it
-runs again, and a button until the next `mouse move`.
+`release` or `type`, which releases all before it starts, or until Benchside ends. If
+the target did not get the whole input, nothing stays down; if only the `--wait` behind
+it failed, as the standard error then tells, it does. If Benchside crashes or is ended
+with `kill -9`, a key may stay down until it runs again, and a button until the next
+`mouse move`.
 
 `benchside state` tells which lock keys are on at the target, as `input.caps_lock`,
 `input.num_lock` and `input.scroll_lock`; they count only while `input.target_connected`
