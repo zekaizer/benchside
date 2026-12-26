@@ -56,7 +56,7 @@ is `Benchside`.
 4. The mouse is locked to the target, and how to get it back: with the right Ctrl
    key, on a Mac also with the right Option key, which a MacBook has.
 5. The target sends no signal.
-6. Changing the driver of the device failed or needs a restart.
+6. Changing the driver of the device needs a restart.
 7. There is no sound.
 8. How to start moving the target's mouse, in relative mode.
 9. Caps Lock is on at the target.
@@ -64,7 +64,8 @@ is `Benchside`.
 
 For 6 seconds after Copy and Save it says instead how that went. After Save there
 is a button to show the file. A text from Send is told the same way: how far it is,
-with a button to stop it, and then how it went.
+with a button to stop it, and then how it went. So is why a change of the driver of
+the device failed.
 
 **Without a signal** the picture is black and says so: "No signal from the target",
 with what to do about it. Keys and clicks still go to the target, because one that
@@ -76,6 +77,8 @@ or in "Recovery". Anything that is not black ends the message at once.
 **Without a device in use** the middle of the window says what is missing: none is
 attached, it was unplugged, or why it cannot be used. If several are attached, it has
 a button for each. On Windows, a device that is not set up has the button "Set up".
+If the last change of the driver of this device failed, the reason is below until the
+device is in use. A restart of Windows that is still needed is said there too.
 
 **Menus** hold what is done in one or two clicks: Send, Mouse, Sound, View,
 More. Send has the combinations that the system of this computer may keep for
@@ -147,9 +150,9 @@ In the View menu.
 
 Only the active window drives a target. Its keys go there wherever the pointer is,
 unless a text field has the focus or a menu is open. Its mouse does over the
-picture. The click that activates the window is not passed on, because it is meant
-for the window: a press within 0.2 seconds after the window became active counts as
-that click.
+picture, and a press there takes the focus from a text field. The click that
+activates the window is not passed on, because it is meant for the window: a press
+within 0.2 seconds after the window became active counts as that click.
 
 ## The pointer over the picture
 
@@ -182,6 +185,9 @@ locked mouse shows no pointer.
   with Wayland the system chooses the place.
 - They are saved half a second after the last change and at the end. There is
   no button to save.
+- If the graphics device is lost, as after an update of its driver, the window closes,
+  lets go of the keys and opens again by itself, as at any other start. If it is lost
+  within 10 seconds after the start, Benchside ends with an error instead.
 
 They are in `settings.json` in the settings folder of the user, which under
 `sudo` is the one who ran it. Several processes share the file, so each writes

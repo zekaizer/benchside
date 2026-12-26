@@ -75,6 +75,11 @@ pub struct Controls {
     /// The part of a motion below one step.
     rest: Vec2,
     front: Front,
+    /// The last press was on the picture, and the main window was not drawn since.
+    pressed: bool,
+    /// How many events of the last input egui did not get, as the window was not
+    /// drawn. The next input starts with them.
+    left: usize,
 }
 
 /// What is in front of the picture. Kept from the last frame of the main window,
@@ -153,6 +158,8 @@ impl Controls {
             wheel: Wheel::default(),
             rest: Vec2::ZERO,
             front: Front::default(),
+            pressed: false,
+            left: 0,
         }
     }
 
@@ -180,7 +187,16 @@ impl Controls {
 
     /// To be called when the main window is drawn.
     pub fn look(&mut self, ctx: &Context) {
+        if std::mem::take(&mut self.pressed) {
+            // egui does so only after a click, not after a drag or a long press.
+            ctx.memory_mut(|m| {
+                if let Some(field) = m.focused() {
+                    m.surrender_focus(field);
+                }
+            });
+        }
         self.front = Front::of(ctx);
+        self.left = 0;
     }
 
     /// For [`Placed::rect`].
@@ -257,6 +273,8 @@ impl Controls {
     /// Take the target's events out of `raw`. Those of another window than the
     /// main one are not the target's.
     pub fn take(&mut self, ctx: &Context, raw: &mut RawInput) {
+        // eframe gives them to whichever window is drawn next.
+        let left = std::mem::take(&mut self.left);
         if raw.viewport_id != ViewportId::ROOT {
             return;
         }
@@ -264,21 +282,22 @@ impl Controls {
             // Nothing is the target's, and what was is already let go of.
             self.let_go(ctx);
             self.active = raw.focused;
+            self.left = raw.events.len();
             return;
         }
         let front = std::mem::take(&mut self.front);
         let covered = |at: Pos2| front.covers(at);
         let before = self.mode;
-        let mut events = Vec::with_capacity(raw.events.len());
-        for event in raw.events.drain(..) {
-            let outcome = self.event(&event, front.typing || front.open, covered);
+        for event in raw.events.split_off(left) {
+            let typing = front.typing && !self.pressed;
+            let outcome = self.event(&event, typing || front.open, covered);
             self.send(outcome.actions);
             if outcome.keep {
-                events.extend(clipboard(ctx, &event));
-                events.push(event);
+                raw.events.extend(clipboard(ctx, &event));
+                raw.events.push(event);
             }
         }
-        raw.events = events;
+        self.left = raw.events.len();
         self.front = front;
         if self.mode != before {
             lock(ctx, self.mode == Mode::Relative { locked: true });
@@ -358,8 +377,12 @@ impl Controls {
             } => {
                 self.pointer = Some(*pos);
                 let activates = self.activated.is_some_and(|at| at.elapsed() < ACTIVATING);
-                let over = over(*pos) && !activates;
-                self.button(button(*b), *pressed, over, place(picture, *pos))
+                let over = over(*pos);
+                if *pressed {
+                    self.pressed = over;
+                }
+                let place = place(picture, *pos);
+                self.button(button(*b), *pressed, over && !activates, place)
             }
             Event::MouseMoved(by) if locked => {
                 self.rest += *by;
@@ -406,7 +429,7 @@ impl Controls {
             Mode::Relative { locked } => {
                 if !*locked && down && over {
                     *locked = true;
-                    // egui sees the click too, and takes the focus from a field.
+                    // Not the target's, it only locks.
                     return Outcome::egui();
                 }
                 *locked
@@ -542,7 +565,7 @@ mod tests {
     use super::*;
     use device::input::{Ch343, Chip};
     use eframe::egui::{
-        Id, Modifiers, MouseWheelSource, PopupCloseBehavior, TouchPhase, pos2, vec2,
+        Id, Modifiers, MouseWheelSource, PopupCloseBehavior, TextEdit, TouchPhase, pos2, vec2,
     };
 
     const PICTURE: Rect = Rect {
@@ -789,7 +812,8 @@ mod tests {
                 ..Default::default()
             };
             w.0.take(&ctx, &mut raw);
-            ctx.run_ui(raw, |_| {}).textures_delta.clear();
+            let mut output = ctx.run_ui(raw, |ui| w.0.look(ui.ctx()));
+            output.textures_delta.clear();
             ctx.input(|i| i.pointer.any_down())
         };
         assert!(!down(Event::PointerMoved(INSIDE)));
@@ -952,6 +976,285 @@ mod tests {
         assert!(!menu.open);
         menu.frame(ViewportId::from_hash_of("another"), vec![]);
         assert_eq!(menu.frame(root, vec![key(Key::A, true)]), 1);
+    }
+
+    /// A window with a text field below `PICTURE`, which has the focus.
+    struct WithField {
+        ctx: Context,
+        w: Window,
+        text: String,
+        /// Where the field is.
+        rect: Rect,
+        /// It is in a menu.
+        menu: bool,
+        time: f64,
+    }
+
+    impl WithField {
+        fn new(mode: Mode, menu: bool) -> WithField {
+            let mut field = WithField {
+                ctx: Context::default(),
+                w: Window::new(mode),
+                text: String::new(),
+                rect: Rect::from_min_size(pos2(100.0, 200.0), vec2(100.0, 20.0)),
+                menu,
+                time: 0.0,
+            };
+            if menu {
+                Popup::open_id(&field.ctx, Id::unique("menu"));
+            }
+            // egui finds out how large the menu is before it shows it.
+            field.frame([]);
+            field.frame([]);
+            for pressed in [true, false] {
+                field.frame([click(field.rect.center(), pressed)]);
+            }
+            assert!(!field.types_on_the_target());
+            field
+        }
+
+        /// As eframe draws a window, a tenth of a second after the last time.
+        fn frame(&mut self, events: impl IntoIterator<Item = Event>) {
+            self.time += 0.1;
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+                time: Some(self.time),
+                events: events.into_iter().collect(),
+                ..Default::default()
+            };
+            self.w.0.take(&self.ctx, &mut raw);
+            let mut output = self.ctx.run_ui(raw, |ui| {
+                let field = TextEdit::singleline(&mut self.text).desired_width(100.0);
+                if self.menu {
+                    let id = Id::unique("menu");
+                    let at = pos2(100.0, 200.0);
+                    let menu = Popup::new(id, ui.ctx().clone(), at, ui.layer_id())
+                        .open_memory(None)
+                        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| ui.add(field));
+                    self.rect = menu.expect("it is open").inner.rect;
+                } else {
+                    ui.put(self.rect, field);
+                }
+                self.w.0.look(ui.ctx());
+            });
+            output.textures_delta.clear();
+        }
+
+        /// Type a letter. It has to get to one of the two.
+        fn types_on_the_target(&mut self) -> bool {
+            let before = self.text.len();
+            self.frame([key(Key::A, true), Event::Text("a".into())]);
+            let target = self.w.0.keys == [0x04];
+            self.frame([key(Key::A, false)]);
+            assert_eq!(self.text.len() - before, usize::from(!target));
+            target
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_target_takes_the_focus_from_a_field() {
+        let mut field = WithField::new(Mode::Absolute, false);
+        field.frame([click(INSIDE, true)]);
+        field.frame([click(INSIDE, false)]);
+        assert!(field.types_on_the_target());
+    }
+
+    #[test]
+    fn a_drag_on_the_target_takes_the_focus_from_a_field() {
+        let mut field = WithField::new(Mode::Absolute, false);
+        field.frame([click(INSIDE, true)]);
+        field.frame([Event::PointerMoved(PICTURE.min)]);
+        field.frame([click(PICTURE.min, false)]);
+        assert!(field.types_on_the_target());
+    }
+
+    #[test]
+    fn a_long_press_on_the_target_takes_the_focus_from_a_field() {
+        let mut field = WithField::new(Mode::Absolute, false);
+        field.frame([click(INSIDE, true)]);
+        field.time += 1.0;
+        field.frame([click(INSIDE, false)]);
+        assert!(field.types_on_the_target());
+    }
+
+    #[test]
+    fn a_press_on_the_target_takes_the_focus_from_a_field_at_once() {
+        let mut field = WithField::new(Mode::Absolute, false);
+        field.frame([click(INSIDE, true)]);
+        assert!(field.types_on_the_target(), "while the button is down");
+        let mut field = WithField::new(Mode::Absolute, false);
+        field.frame([click(INSIDE, true), key(Key::A, true)]);
+        assert_eq!(field.w.0.keys, [0x04], "in the same frame");
+    }
+
+    #[test]
+    fn a_drag_that_activates_the_window_takes_the_focus_from_a_field() {
+        let mut field = WithField::new(Mode::Absolute, false);
+        field.frame([Event::WindowFocused(false)]);
+        field.frame([Event::WindowFocused(true), click(INSIDE, true)]);
+        assert!(field.w.0.buttons.is_empty());
+        field.frame([Event::PointerMoved(PICTURE.min)]);
+        field.frame([click(PICTURE.min, false)]);
+        assert!(field.types_on_the_target());
+    }
+
+    #[test]
+    fn a_long_press_that_locks_the_mouse_takes_the_focus_from_a_field() {
+        let mut field = WithField::new(Mode::Relative { locked: false }, false);
+        field.frame([click(INSIDE, true)]);
+        field.time += 1.0;
+        field.frame([click(INSIDE, false)]);
+        field.frame([key(Key::ControlRight, true), key(Key::ControlRight, false)]);
+        assert_eq!(field.w.0.mode(), Mode::Relative { locked: false });
+        assert!(field.types_on_the_target());
+    }
+
+    #[test]
+    fn a_drag_that_moves_the_locked_mouse_takes_the_focus_from_a_field() {
+        let mut field = WithField::new(Mode::Relative { locked: false }, false);
+        field.frame([click(INSIDE, true)]);
+        field.frame([Event::PointerMoved(PICTURE.min)]);
+        field.frame([click(PICTURE.min, false)]);
+        field.frame([key(Key::ControlRight, true), key(Key::ControlRight, false)]);
+        assert!(field.types_on_the_target());
+    }
+
+    #[test]
+    fn a_field_that_is_pressed_after_the_target_has_the_focus() {
+        let mut field = WithField::new(Mode::Absolute, false);
+        let at = field.rect.center();
+        field.frame([click(INSIDE, true), click(INSIDE, false), click(at, true)]);
+        assert!(!field.types_on_the_target());
+    }
+
+    #[test]
+    fn a_drag_beside_the_target_leaves_a_field_the_focus() {
+        for menu in [false, true] {
+            // With a menu open, the picture is not the target's.
+            let at = if menu { INSIDE } else { OUTSIDE };
+            let mut field = WithField::new(Mode::Absolute, menu);
+            field.frame([click(at, true)]);
+            field.frame([Event::PointerMoved(at + vec2(0.0, 40.0))]);
+            field.frame([click(at + vec2(0.0, 40.0), false)]);
+            assert!(!field.types_on_the_target());
+        }
+    }
+
+    /// The main window as eframe runs it. Without a pass of egui, as while the
+    /// system shows nothing of the window, the next input starts with the events
+    /// that were left of the last.
+    struct Hidden {
+        ctx: Context,
+        w: Window,
+        left: RawInput,
+    }
+
+    impl Hidden {
+        fn new(mode: Mode) -> Hidden {
+            Hidden {
+                ctx: Context::default(),
+                w: Window::new(mode),
+                left: RawInput::default(),
+            }
+        }
+
+        fn take(&mut self, viewport_id: ViewportId, events: Vec<Event>) -> RawInput {
+            let mut raw = std::mem::take(&mut self.left);
+            raw.append(RawInput {
+                viewport_id,
+                viewports: [(viewport_id, Default::default())].into_iter().collect(),
+                events,
+                ..Default::default()
+            });
+            self.w.0.take(&self.ctx, &mut raw);
+            raw
+        }
+
+        fn hidden(&mut self, events: impl Into<Vec<Event>>) {
+            self.left = self.take(ViewportId::ROOT, events.into());
+        }
+
+        /// Returns how many events egui got.
+        fn shown(&mut self, events: impl Into<Vec<Event>>) -> usize {
+            let raw = self.take(ViewportId::ROOT, events.into());
+            let got = raw.events.len();
+            let mut output = self.ctx.run_ui(raw, |ui| self.w.0.look(ui.ctx()));
+            output.textures_delta.clear();
+            got
+        }
+    }
+
+    #[test]
+    fn a_click_that_locked_the_mouse_is_not_the_targets_later() {
+        let mut window = Hidden::new(Mode::Relative { locked: false });
+        window.hidden([click(INSIDE, true)]);
+        assert_eq!(window.w.0.mode(), Mode::Relative { locked: true });
+        assert_eq!(window.shown([]), 1);
+        assert_eq!(window.w.0.buttons, []);
+    }
+
+    #[test]
+    fn a_click_does_not_lock_the_mouse_again_after_it_was_given_back() {
+        let mut window = Hidden::new(Mode::Relative { locked: false });
+        window.hidden([click(INSIDE, true), click(INSIDE, false)]);
+        window.hidden([key(Key::ControlRight, true), key(Key::ControlRight, false)]);
+        assert_eq!(window.shown([]), 2);
+        assert_eq!(window.w.0.mode(), Mode::Relative { locked: false });
+    }
+
+    #[test]
+    fn a_key_stays_down_after_the_window_was_hidden() {
+        let mut window = Hidden::new(Mode::Absolute);
+        window.hidden([Event::WindowFocused(false), Event::WindowFocused(true)]);
+        window.hidden([key(Key::A, true)]);
+        assert_eq!(window.shown([]), 2);
+        assert_eq!(window.w.0.keys, [0x04]);
+    }
+
+    #[test]
+    fn a_click_long_after_the_window_was_activated_is_the_targets() {
+        let mut window = Hidden::new(Mode::Absolute);
+        window.hidden([Event::WindowFocused(true)]);
+        window.w.0.activated = Instant::now().checked_sub(ACTIVATING);
+        window.shown([click(INSIDE, true)]);
+        assert_eq!(window.w.0.buttons, [Button::Left]);
+    }
+
+    #[test]
+    fn a_click_while_a_script_has_the_target_is_not_the_targets_later() {
+        let mut window = Hidden::new(Mode::Absolute);
+        window.w.0.gate.close(None).unwrap();
+        window.hidden([click(INSIDE, true)]);
+        window.w.0.gate.open();
+        assert_eq!(window.shown([]), 1);
+        assert_eq!(window.w.0.buttons, []);
+    }
+
+    #[test]
+    fn a_second_click_at_the_same_place_is_the_targets() {
+        let clicked = || [click(INSIDE, true), click(INSIDE, false)];
+        let mut window = Hidden::new(Mode::Absolute);
+        window.hidden(clicked());
+        window.hidden([click(INSIDE, true)]);
+        assert_eq!(window.w.0.buttons, [Button::Left]);
+        window.hidden([click(INSIDE, false)]);
+        assert_eq!(window.w.0.buttons, []);
+        window.shown([click(INSIDE, true)]);
+        assert_eq!(window.w.0.buttons, [Button::Left]);
+        // After a pass nothing is left of the last input.
+        window.shown([click(INSIDE, false)]);
+        assert_eq!(window.w.0.buttons, []);
+    }
+
+    #[test]
+    fn a_click_is_the_targets_after_another_window_got_what_was_left() {
+        let mut window = Hidden::new(Mode::Absolute);
+        window.hidden([click(INSIDE, true), click(INSIDE, false)]);
+        let another = ViewportId::from_hash_of("another");
+        assert_eq!(window.take(another, vec![]).events.len(), 2);
+        window.shown([click(INSIDE, true)]);
+        assert_eq!(window.w.0.buttons, [Button::Left]);
     }
 
     /// The picture is four times as large as its room, which is `PICTURE`.
