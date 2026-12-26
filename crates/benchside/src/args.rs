@@ -353,13 +353,19 @@ pub enum WaitFor {
     },
     /// This text is in the picture, in one line; prints where, as --wait does
     ///
-    /// Also if it was there before the wait began, unless --new is there: the text of a
-    /// command that was typed counts too. The line around it, as it was read, goes to the
+    /// A part of a word or a number is enough: `ok` is found in `Looking`, and 7 in 17. So
+    /// wait for more of the line, such as `status: ok`. A single letter or digit is often
+    /// found where it is not.
+    ///
+    /// What was there before the wait began counts too, such as the text of a command that
+    /// was typed, unless --new is there. The line around it, as it was read, goes to the
     /// standard error; so does the line most like it if the time is over.
     ///
     /// It is read with the models that `ocr install` installs. Spaces do not count, nor
     /// do upper and lower case and what is easily mixed up, such as 0 and O or 1, l and
-    /// I. This is stricter within words: `ok` is not in `to keep`, nor 100 in `Looking`.
+    /// I. But the end of one word and the beginning of the next are not one word: `ok` is
+    /// not found in `to keep`. Nor are letters within a word taken for a number, unless
+    /// they could well be one: 100 is not found in `Looking`.
     /// A label that goes over two lines is not found: wait for one of its lines.
     ///
     /// A text that comes and goes while a picture is being read is missed: reading takes

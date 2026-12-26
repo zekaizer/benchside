@@ -135,6 +135,10 @@ their names do not matter. `ocr remove` deletes them.
 around it, as it was read, goes to the standard error. If the time is over, so does the
 line most like it. Its options are those of the other waits, and `--new`.
 
+A part of a word or a number is enough: `ok` is found in `Looking`, and `7` in `17`. So
+wait for more of the line, such as `status: ok`. A single letter or digit is often found
+where it is not, because another one or an icon can look like it.
+
 A text that was there before counts too, such as the command that was typed. With `--new`
 it does not, also if it scrolls. Nor does what comes in the first half second of the
 wait, so use it for what takes longer:
@@ -157,8 +161,10 @@ has the place of every piece of text, and how sure it is.
 
 What is read is a guess: 0 and O, or 1, l and I, are easily mixed up, and spaces get lost.
 `wait text` takes them as the same, leaves out spaces and upper or lower case, and takes
-what is nearly as likely as what was read, so one other letter may be in it. It is
-stricter within words: `ok` is not in `to keep`, nor `100` in `Looking`. It also
+what is nearly as likely as what was read, so one other letter may be in it. But the end
+of one word and the beginning of the next are not one word: `ok` is not found in
+`to keep`. Nor are letters within a word taken for a number, unless they could well be
+one: `100` is not found in `Looking`. It also
 finds a backslash on Korean Windows, which draws a ₩ that `text` prints as W or #.
 Do not rely on a number that `text` prints without looking at the picture.
 
