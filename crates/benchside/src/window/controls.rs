@@ -96,10 +96,11 @@ struct Front {
 impl Front {
     fn of(ctx: &Context) -> Front {
         let open = Popup::is_any_open(ctx);
+        let typing = ctx.text_edit_focused();
         ctx.memory(|m| Front {
             open: open || m.top_modal_layer().is_some(),
             areas: m.areas().clone(),
-            typing: m.focused().is_some(),
+            typing,
         })
     }
 
@@ -282,6 +283,11 @@ impl Controls {
             // Nothing is the target's, and what was is already let go of.
             self.let_go(ctx);
             self.active = raw.focused;
+            if self.target.is_some() && !self.front.typing && !self.front.open {
+                // They were meant for the target, not for the buttons of the window.
+                raw.events
+                    .retain(|e| !matches!(e, Event::Key { pressed: true, .. } | Event::Text(_)));
+            }
             self.left = raw.events.len();
             return;
         }
@@ -935,7 +941,7 @@ mod tests {
                     .show(|ui| ui.label("menu"));
                 self.open = Popup::is_any_open(ui.ctx());
                 if self.typing {
-                    ui.memory_mut(|m| m.request_focus(Id::unique("field")));
+                    ui.text_edit_singleline(&mut String::new()).request_focus();
                 }
                 self.w.0.look(ui.ctx());
             });
@@ -1290,6 +1296,81 @@ mod tests {
         assert_eq!(window.take(another, vec![]).events.len(), 2);
         window.shown([click(INSIDE, true)]);
         assert_eq!(window.w.0.buttons, [Button::Left]);
+    }
+
+    /// The main window with a button.
+    struct WithButton {
+        ctx: Context,
+        w: Window,
+        clicked: bool,
+    }
+
+    impl WithButton {
+        fn new() -> WithButton {
+            let mut window = WithButton {
+                ctx: Context::default(),
+                w: Window::new(Mode::Absolute),
+                clicked: false,
+            };
+            window.frame(vec![]);
+            window
+        }
+
+        /// As eframe draws a window.
+        fn frame(&mut self, events: Vec<Event>) {
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+                events,
+                ..Default::default()
+            };
+            self.w.0.take(&self.ctx, &mut raw);
+            let mut output = self.ctx.run_ui(raw, |ui| {
+                self.clicked |= ui.button("Panel").clicked();
+                self.w.0.look(ui.ctx());
+            });
+            output.textures_delta.clear();
+        }
+
+        fn stroke(&mut self, stroke: Key) {
+            for pressed in [true, false] {
+                self.frame(vec![key(stroke, pressed)]);
+            }
+        }
+    }
+
+    #[test]
+    fn keys_do_not_use_the_window_while_a_script_has_the_target() {
+        let mut window = WithButton::new();
+        window.w.0.gate.close(None).unwrap();
+        window.stroke(Key::Tab);
+        window.stroke(Key::Enter);
+        assert!(!window.clicked);
+    }
+
+    #[test]
+    fn keys_choose_a_device_while_none_is_in_use() {
+        let mut window = WithButton::new();
+        window.w.0.target = None;
+        for closed in [false, true] {
+            if closed {
+                window.w.0.gate.close(None).unwrap();
+            }
+            window.stroke(Key::Tab);
+            window.stroke(Key::Enter);
+            assert!(std::mem::take(&mut window.clicked), "closed: {closed}");
+        }
+    }
+
+    #[test]
+    fn a_button_with_the_focus_does_not_keep_the_keys_from_the_target() {
+        let mut window = WithButton::new();
+        // The device is away for a moment.
+        let target = window.w.0.target.take();
+        window.stroke(Key::Tab);
+        window.w.0.target = target;
+        window.frame(vec![]);
+        window.frame(vec![key(Key::A, true)]);
+        assert_eq!(window.w.0.keys, [0x04]);
     }
 
     /// The picture is four times as large as its room, which is `PICTURE`.
