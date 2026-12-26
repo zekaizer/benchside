@@ -81,6 +81,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-win32
 
+      # Not in a job of its own: GitHub cancels a job that gets no runner in 15
+      # minutes, and those with macOS are scarce.
+      - name: Test
+        if: matrix.system == 'macos'
+        run: cargo test --locked --workspace
+
       - name: Build
         run: tools/dist.sh ${{ matrix.system }}
 
@@ -113,18 +119,10 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-  test:
-    name: test (${{ matrix.system }})
-    runs-on: ${{ matrix.runner }}
+  test-linux:
+    name: test (linux)
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - system: linux
-            runner: ubuntu-26.04
-          - system: macos
-            runner: macos-26
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -134,7 +132,6 @@ jobs:
           rustup default "$RUST"
 
       - name: Install ALSA and a software Vulkan driver
-        if: matrix.system == 'linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -195,7 +192,7 @@ jobs:
 
   attach:
     if: github.event_name == 'release'
-    needs: [build, test, test-windows]
+    needs: [build, test-linux, test-windows]
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
