@@ -458,10 +458,13 @@ impl eframe::App for App {
             self.title = title;
         }
         self.holder.follow(&state);
-        let stream = match state {
-            State::Live(live) => Some(live.generation),
+        let live = match &state {
+            State::Live(l) => Some(&**l),
             _ => None,
         };
+        // Not in `ui`: the target is heard while the window is hidden too.
+        self.speaker.follow(live);
+        let stream = live.map(|l| l.generation);
         let values = &self.values;
         let sample = |now: &mut Snapshot| values.sample(now);
         if self.diagnostics.follow(Instant::now(), stream, sample) {
@@ -480,7 +483,6 @@ impl eframe::App for App {
         let gpu = frame.wgpu_render_state().expect("eframe runs on wgpu");
         self.follow(live, gpu);
         self.recall(ui.ctx(), live);
-        self.speaker.follow(live);
         let status = live.map(|l| self.status(l));
         let live_status = live.zip(status.as_ref());
         let fullscreen = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
