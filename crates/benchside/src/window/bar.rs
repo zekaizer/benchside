@@ -128,7 +128,7 @@ impl Status {
             | Status::Shot(News::NotCopied(why) | News::NotSaved(why)) => why,
             Status::Shot(News::Saved(file)) => file.to_str().unwrap_or_default(),
             Status::NoSignal => "The target's HDMI cable is not connected, or it is asleep or off.",
-            Status::Unseen => "Its USB cable is not connected, or the target is off.",
+            Status::Unseen => "Its USB cable is not connected, or the target is off or asleep.",
             _ => "",
         }
     }
