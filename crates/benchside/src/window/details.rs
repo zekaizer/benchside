@@ -45,6 +45,8 @@ const REMEDY_WIDTH: f32 = 230.0;
 #[derive(Clone)]
 pub struct Details {
     history: Arc<Mutex<History>>,
+    /// Of the last stream that ended, for the report.
+    before: Arc<Mutex<Option<History>>>,
     events: Log,
     window: Arc<Mutex<Window>>,
 }
@@ -84,9 +86,15 @@ impl Details {
     pub fn new(history: Arc<Mutex<History>>, events: Log) -> Details {
         Details {
             history,
+            before: Arc::default(),
             events,
             window: Arc::default(),
         }
+    }
+
+    /// The history of a stream that has `ended`.
+    pub fn keep_before(&self, ended: History) {
+        *self.before.lock().unwrap() = Some(ended);
     }
 
     fn window(&self) -> MutexGuard<'_, Window> {
@@ -128,7 +136,7 @@ impl Details {
     }
 
     /// Never writes over another file.
-    fn save_in(&self, directory: &Path) -> io::Result<PathBuf> {
+    pub(super) fn save_in(&self, directory: &Path) -> io::Result<PathBuf> {
         let time = SystemTime::now().duration_since(UNIX_EPOCH);
         let seconds = time.map_or(0, |t| t.as_secs());
         let name = format!("benchside-report-{seconds}");
@@ -137,6 +145,7 @@ impl Details {
             "system": std::env::consts::OS,
             "architecture": std::env::consts::ARCH,
             "history": &*self.history.lock().unwrap(),
+            "before": &*self.before.lock().unwrap(),
             "events": self.events.events(),
         });
         let report = serde_json::to_vec(&report)?;

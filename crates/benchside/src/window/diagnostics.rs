@@ -63,7 +63,10 @@ impl Diagnostics {
     ) -> bool {
         let mut history = self.history.lock().unwrap();
         if self.stream != stream {
-            *history = History::new(SNAPSHOTS);
+            let ended = std::mem::replace(&mut *history, History::new(SNAPSHOTS));
+            if self.stream.is_some() {
+                self.details.keep_before(ended);
+            }
         } else if self.taken.is_some_and(|t| now - t < EVERY) {
             return false;
         }
@@ -450,6 +453,35 @@ mod tests {
         // Another stream counts from the start.
         assert_eq!(at(2100, 2, 5), (true, None));
         assert_eq!(at(3100, 2, 65), (true, Some(60.0)));
+    }
+
+    #[test]
+    fn a_report_has_what_was_before_the_device_was_opened_again() {
+        let recorder =
+            diag::events::Recorder::new(Instant::now(), tracing::Level::INFO, 0, 1, None);
+        let mut d = Diagnostics::new(recorder.log());
+        let t = Instant::now();
+        let mut at = |s, stream, dropped| {
+            d.follow(t + Duration::from_secs(s), stream, frames(0, dropped));
+        };
+        at(0, Some(1), 0);
+        at(1, Some(1), 4321);
+        // Longer than one snapshot without a stream.
+        at(2, None, 0);
+        at(3, None, 0);
+        at(4, Some(2), 7);
+        let name = format!("benchside-before-{}", std::process::id());
+        let directory = std::env::temp_dir().join(name);
+        std::fs::create_dir(&directory).unwrap();
+        let path = d.details.save_in(&directory).unwrap();
+        let report = std::fs::read(path).unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&report).unwrap();
+        let newest = |of: &str| {
+            let snapshots = report[of]["snapshots"].as_array()?;
+            snapshots.last()?[1]["values"]["video.dropped"].as_u64()
+        };
+        assert_eq!([newest("before"), newest("history")], [Some(4321), Some(7)]);
     }
 
     #[test]

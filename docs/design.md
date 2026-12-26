@@ -334,5 +334,6 @@ and the events. Keys and clicks in this window do not go to the target.
   A frame that waited because the window was hidden does not count.
 
 "Save report", in both, writes the values of the last minute and the events to
-the downloads of the user as a JSON file. It has the serial number in it, and
-its hint says so.
+the downloads of the user as a JSON file. The values start again with every
+stream, so it also has those of the last minute of the stream before, where the
+trouble may have been. It has the serial number in it, and its hint says so.
