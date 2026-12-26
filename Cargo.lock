@@ -155,7 +155,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "benchside"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "bytemuck",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "ch9329"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nusb",
 ]
@@ -614,7 +614,7 @@ checksum = "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
 
 [[package]]
 name = "device"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ch9329",
  "diag",
@@ -627,7 +627,7 @@ dependencies = [
 
 [[package]]
 name = "diag"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1282,7 +1282,7 @@ dependencies = [
 
 [[package]]
 name = "ipc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "libc",
@@ -1548,7 +1548,7 @@ dependencies = [
 
 [[package]]
 name = "ms2131"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "diag",
  "nusb",
@@ -2090,7 +2090,7 @@ dependencies = [
 
 [[package]]
 name = "ocr"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "image",
  "rten",
@@ -2226,7 +2226,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "playback"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cpal",
  "diag",
@@ -3068,7 +3068,7 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "usb"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "io-kit-sys",
  "nusb",
