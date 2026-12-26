@@ -382,11 +382,13 @@ pub fn until(
         let now = seen.as_ref().ok().and_then(Option::as_ref);
         if let Goal::Settled { before, .. } = goal {
             let before = before.as_ref();
-            reacted |= !before.zip(now).is_some_and(|(b, n)| watch.untouched(b, n));
-            changed |= now.is_some_and(|now| {
-                !before
-                    .is_some_and(|b| b.picture == now.picture && watch.alike(&b.parts, &now.parts))
-            });
+            reacted = reacted || !before.zip(now).is_some_and(|(b, n)| watch.untouched(b, n));
+            changed = changed
+                || now.is_some_and(|now| {
+                    !before.is_some_and(|b| {
+                        b.picture == now.picture && watch.alike(&b.parts, &now.parts)
+                    })
+                });
         }
         // What is there, and how long it has to stay.
         let (there, time) = match (goal, now) {
@@ -773,6 +775,14 @@ mod tests {
         // It comes back.
         let flash = show(vec![grey(0), grey(50), grey(0)]);
         assert_eq!(until(&goal(), &all(0.0), LONG, flash), Ok(Ended::Met));
+        // So early that it is back before it had to have changed.
+        let within = Goal::Settled {
+            before: grey(0).unwrap(),
+            still: 2 * SHORT,
+            within: Some(SHORT),
+        };
+        let early = show(vec![grey(200), grey(0)]);
+        assert_eq!(until(&within, &all(0.0), LONG, early), Ok(Ended::Met));
         let nothing = show(vec![grey(0)]);
         assert_eq!(
             until(&goal(), &all(0.0), 3 * SHORT, nothing),

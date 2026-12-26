@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use super::*;
 use usb::Location;
 
@@ -5,6 +7,8 @@ use usb::Location;
 #[derive(Default)]
 struct Plugs {
     attached: Vec<Unit>,
+    /// So many more looks find nothing.
+    away: usize,
     /// Opening fails with this.
     broken: Option<String>,
     /// Another program has it for so many more tries to open it.
@@ -75,7 +79,12 @@ impl diag::Sample for Nothing {
 
 impl Bus for Fake {
     fn list(&mut self) -> Result<Vec<Unit>, String> {
-        Ok(self.0.lock().unwrap().attached.clone())
+        let mut p = self.0.lock().unwrap();
+        if p.away > 0 {
+            p.away -= 1;
+            return Ok(Vec::new());
+        }
+        Ok(p.attached.clone())
     }
 
     fn is_set_up(&mut self, _: &Unit) -> Result<bool, String> {
@@ -149,7 +158,8 @@ fn unit(serial: &str, port: u8) -> Unit {
 struct Bench {
     usb: Fake,
     device: Device,
-    changed: Receiver<()>,
+    /// At every change: the state then, described by [`name`].
+    changed: Receiver<String>,
 }
 
 impl Bench {
@@ -162,10 +172,14 @@ impl Bench {
         usb.0.lock().unwrap().attached = attached.to_vec();
         let (tx, changed) = mpsc::channel();
         let tx = Mutex::new(tx);
+        let handle = Arc::new(OnceLock::<Handle>::new());
+        let started = handle.clone();
         let notify: Notify = Arc::new(move || {
-            let _ = tx.lock().unwrap().send(());
+            let state = started.get().map(|h| name(&h.state()));
+            let _ = tx.lock().unwrap().send(state.unwrap_or_default());
         });
         let device = Device::on(usb.clone(), wanted, Box::new(memory), notify);
+        let _ = handle.set(device.handle());
         Bench {
             usb,
             device,
@@ -194,6 +208,19 @@ impl Bench {
             let left = deadline.saturating_duration_since(Instant::now());
             if self.changed.recv_timeout(left).is_err() {
                 panic!("state is {now:?}, not {want:?}");
+            }
+        }
+    }
+
+    /// Wait until the state changes to `want`, and give those before it.
+    #[track_caller]
+    fn states_until(&self, want: &str) -> Vec<String> {
+        let mut seen = Vec::new();
+        loop {
+            match self.changed.recv_timeout(Duration::from_secs(5)) {
+                Ok(state) if state == want => return seen,
+                Ok(state) => seen.push(state),
+                Err(_) => panic!("never {want:?}, only {seen:?}"),
             }
         }
     }
@@ -457,6 +484,83 @@ fn a_device_is_opened_again_when_asked() {
         State::Live(live) => assert_eq!(live.mode, MODES[1], "in the same mode"),
         other => panic!("{other}"),
     }
+}
+
+/// The device's thread stops at the fake USB until `ask` is done, so that nothing
+/// happens between two requests.
+#[track_caller]
+fn never_unplugged(b: &Bench, want: &str, ask: impl FnOnce(&mut Plugs, &Handle)) {
+    let mut plugs = b.usb.0.lock().unwrap();
+    ask(&mut plugs, &b.device.handle());
+    drop(plugs);
+    let states = b.states_until(want);
+    assert!(!states.contains(&"waiting".into()), "{states:?}");
+    assert_eq!(b.usb.0.lock().unwrap().away, 0, "it was missed");
+}
+
+#[test]
+fn a_device_that_is_missing_after_its_mode_changed_is_not_unplugged() {
+    let b = Bench::new(&[unit("A", 1)], Wanted::Any);
+    b.until("live A #1");
+    never_unplugged(&b, "live A #2", |usb, device| {
+        usb.away = 1;
+        device.use_mode(MODES[1]);
+    });
+}
+
+#[test]
+fn a_device_that_is_missing_after_it_failed_in_a_mode_is_not_unplugged() {
+    let b = Bench::new(&[unit("A", 1)], Wanted::Any);
+    b.until("live A #1");
+    b.usb.0.lock().unwrap().broken = Some("no".into());
+    b.device.handle().use_mode(MODES[1]);
+    b.until("failed A: no");
+    never_unplugged(&b, "live A #2", |usb, device| {
+        usb.broken = None;
+        usb.away = 1;
+        device.use_mode(MODES[0]);
+    });
+}
+
+#[test]
+fn a_device_that_is_missing_after_it_was_closed_to_open_it_again_is_not_unplugged() {
+    let b = Bench::new(&[unit("A", 1)], Wanted::Any);
+    b.until("live A #1");
+    never_unplugged(&b, "live A #2", |usb, device| {
+        usb.away = 1;
+        device.reopen();
+    });
+    // As with a double click.
+    never_unplugged(&b, "live A #3", |usb, device| {
+        usb.away = 2;
+        device.reopen();
+        device.reopen();
+    });
+}
+
+#[test]
+fn a_device_that_is_unplugged_while_its_mode_changes_is_waited_for() {
+    let b = Bench::new(&[unit("A", 1)], Wanted::Any);
+    b.until("live A #1");
+    b.plug(&[]);
+    b.device.handle().use_mode(MODES[1]);
+    b.until("waiting");
+    b.plug(&[unit("A", 1)]);
+    b.until("live A #2");
+}
+
+#[test]
+fn an_unplugged_device_is_not_said_to_be_opened_when_asked() {
+    let b = Bench::new(&[unit("A", 1)], Wanted::Any);
+    b.until("live A #1");
+    b.plug(&[]);
+    b.end_stream("unplugged");
+    b.until("waiting");
+    let device = b.device.handle();
+    device.reopen();
+    // Answered after the look.
+    assert!(device.set_picture_settings(brightness(0)).recv().is_err());
+    assert_eq!(name(&device.state()), "waiting");
 }
 
 #[test]

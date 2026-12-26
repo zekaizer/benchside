@@ -119,11 +119,9 @@ impl Typing {
             let send = |actions| {
                 let sent = gate.send(&input, actions);
                 let taken = sent.ok_or("a script controls the target")?;
-                let taken = Reply::wait(taken).map_err(|e| e.to_string());
-                repaint();
-                taken
+                Reply::wait(taken).map_err(|e| e.to_string())
             };
-            let news = type_all(strokes, &progress, send);
+            let news = type_all(strokes, &progress, &*repaint, send);
             let _ = ended.send(news);
             repaint();
         });
@@ -159,11 +157,13 @@ impl Typing {
 
 pub const STOP: &str = "Leave out the rest of the text";
 
-/// `send` returns once the target has got the actions. They are whole keystrokes,
-/// so nothing is held down between them.
+/// `tell` is called once `progress` has the next number. `send` returns once the
+/// target has got the actions. They are whole keystrokes, so nothing is held down
+/// between them.
 fn type_all(
     strokes: Vec<Vec<Action>>,
     progress: &Progress,
+    mut tell: impl FnMut(),
     mut send: impl FnMut(Vec<Action>) -> Result<(), String>,
 ) -> News {
     let total = strokes.len();
@@ -177,6 +177,7 @@ fn type_all(
             return News::Failed(why);
         }
         progress.typed.store(typed + 1, Ordering::Relaxed);
+        tell();
     }
     News::Typed
 }
@@ -188,21 +189,25 @@ mod tests {
     #[test]
     fn a_text_is_typed_to_its_end() {
         let progress = Progress::default();
-        let mut sent = Vec::new();
+        let (mut sent, mut told) = (Vec::new(), Vec::new());
         let strokes = text::strokes("abc").unwrap();
-        let news = type_all(strokes.clone(), &progress, |actions| {
+        let tell = || told.push(progress.typed.load(Ordering::Relaxed));
+        let news = type_all(strokes.clone(), &progress, tell, |actions| {
             assert_eq!(progress.typed.load(Ordering::Relaxed), sent.len());
             sent.push(actions);
             Ok(())
         });
         assert_eq!((news, sent), (News::Typed, strokes));
+        assert_eq!(told, [1, 2, 3]);
     }
 
     #[test]
     fn a_text_that_is_stopped_leaves_out_the_rest() {
         let progress = Progress::default();
         let mut sent = Vec::new();
-        let news = type_all(text::strokes("abcd").unwrap(), &progress, |actions| {
+        let strokes = text::strokes("abcd").unwrap();
+        let tell = || {};
+        let news = type_all(strokes, &progress, tell, |actions| {
             sent.push(actions);
             progress.stop.store(sent.len() == 2, Ordering::Relaxed);
             Ok(())
@@ -216,7 +221,8 @@ mod tests {
     fn a_failure_ends_the_text() {
         let mut sent = Vec::new();
         let strokes = text::strokes("abcd").unwrap();
-        let news = type_all(strokes, &Progress::default(), |actions| {
+        let tell = || {};
+        let news = type_all(strokes, &Progress::default(), tell, |actions| {
             sent.push(actions);
             match sent.len() {
                 2 => Err("refused".into()),

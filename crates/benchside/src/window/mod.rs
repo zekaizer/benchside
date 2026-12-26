@@ -719,9 +719,9 @@ fn title(state: &State, settings: &Settings) -> String {
 
 /// Repaints the main window once.
 fn repaints(ctx: egui::Context) -> Notify {
-    // Without a delay it would be twice, and without the ID it would be the
-    // window that egui draws at that moment.
-    Arc::new(move || ctx.request_repaint_after_for(Duration::from_millis(1), ViewportId::ROOT))
+    // The shortest delay, but not zero: for zero egui paints twice. Without the ID it
+    // would be the window that egui draws at that moment.
+    Arc::new(move || ctx.request_repaint_after_for(Duration::from_nanos(1), ViewportId::ROOT))
 }
 
 #[cfg(test)]
@@ -900,6 +900,26 @@ mod tests {
             assert_eq!(title(&state), "Mac mini - Benchside", "{state}");
         }
         assert_eq!(name(&a(), &settings), "Mac mini (A1)");
+    }
+
+    #[test]
+    fn a_repaint_comes_at_once_and_once() {
+        let ctx = egui::Context::default();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        ctx.set_request_repaint_callback(move |r| seen.lock().unwrap().push(r.delay));
+        let pass = || {
+            let mut output = ctx.run_ui(Default::default(), |_| {});
+            output.textures_delta.clear();
+        };
+        // egui asks for a few passes after its start.
+        while ctx.has_requested_repaint() {
+            pass();
+        }
+        asked.lock().unwrap().clear();
+        repaints(ctx.clone())();
+        pass();
+        assert_eq!(*asked.lock().unwrap(), [Duration::from_nanos(1)]);
     }
 
     #[test]

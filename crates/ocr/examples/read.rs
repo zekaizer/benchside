@@ -1,5 +1,5 @@
 //! Reads PNG files with the models in a folder, and times it:
-//! `read FOLDER any|latin [--json] PNG...`
+//! `read FOLDER any|korean|latin [--json] PNG...`
 
 use std::path::Path;
 use std::time::Instant;
@@ -11,6 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut arguments = std::env::args().skip(1);
     let folder = arguments.next().ok_or("name the folder of the models")?;
     let script = match arguments.next().as_deref() {
+        Some("korean") => Script::Korean,
         Some("latin") => Script::Latin,
         _ => Script::Any,
     };

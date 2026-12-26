@@ -69,7 +69,9 @@ pub const FILES: [File; 5] = [FINDER, LATIN, LATIN_LETTERS, KOREAN, KOREAN_LETTE
 pub enum Script {
     /// Reads a text without Korean twice.
     Any,
-    /// Twice as fast, but Korean is read as something else.
+    /// Reads every text once, but Latin letters a bit worse.
+    Korean,
+    /// Reads every text once, but Korean as something else.
     Latin,
 }
 
@@ -98,20 +100,26 @@ fn failed(error: impl fmt::Display) -> Error {
 
 pub struct Models {
     finder: Model,
-    latin: Reader,
-    korean: Option<Reader>,
+    reader: Reader,
+    /// Reads again what has no Korean, as it is better at Latin.
+    again: Option<Reader>,
 }
 
 impl Models {
-    /// `folder`: has [`FILES`].
+    /// `folder`: has [`FILES`], or those that `script` needs.
     pub fn open(folder: &Path, script: Script) -> Result<Models, Error> {
+        let finder = model(folder, FINDER)?;
+        let korean = || Reader::open(folder, KOREAN, KOREAN_LETTERS);
+        let latin = || Reader::open(folder, LATIN, LATIN_LETTERS);
+        let (reader, again) = match script {
+            Script::Any => (korean()?, Some(latin()?)),
+            Script::Korean => (korean()?, None),
+            Script::Latin => (latin()?, None),
+        };
         Ok(Models {
-            finder: model(folder, FINDER)?,
-            latin: Reader::open(folder, LATIN, LATIN_LETTERS)?,
-            korean: match script {
-                Script::Any => Some(Reader::open(folder, KOREAN, KOREAN_LETTERS)?),
-                Script::Latin => None,
-            },
+            finder,
+            reader,
+            again,
         })
     }
 }
@@ -319,13 +327,12 @@ impl Eyes for Models {
     }
 
     fn read(&self, lines: &[RgbImage]) -> Result<Vec<Read>, Error> {
-        let Some(korean) = &self.korean else {
-            return each(lines, |line| self.latin.read(line));
-        };
-        // The other is better at Latin.
-        each(lines, |line| match korean.read(line)? {
-            read if read.letters.iter().any(|l| hangul(l.letter)) => Ok(read),
-            _ => self.latin.read(line),
+        each(lines, |line| {
+            let read = self.reader.read(line)?;
+            match &self.again {
+                Some(again) if !read.letters.iter().any(|l| hangul(l.letter)) => again.read(line),
+                _ => Ok(read),
+            }
         })
     }
 }
@@ -460,5 +467,20 @@ mod tests {
             matches!(&error, Error::Missing(p) if p.ends_with(FINDER.name)),
             "{error}"
         );
+    }
+
+    #[test]
+    fn only_the_model_for_korean_is_needed_for_it() {
+        let folder = std::env::temp_dir().join(format!("benchside-ocr-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        for file in [FINDER, KOREAN, KOREAN_LETTERS] {
+            std::fs::write(folder.join(file.name), "").unwrap();
+        }
+        let missing = |script| Models::open(&folder, script).err().map(|e| e.to_string());
+        let (korean, any) = (missing(Script::Korean), missing(Script::Any));
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(korean, None);
+        let latin = Error::Missing(folder.join(LATIN_LETTERS.name));
+        assert_eq!(any, Some(latin.to_string()));
     }
 }

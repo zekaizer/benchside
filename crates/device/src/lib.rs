@@ -497,11 +497,13 @@ impl<B: Bus> Worker<B> {
                 (Ok(Event::Reopen), phase) => {
                     tracing::info!(target: "device", "opening the device again");
                     self.busy = 0;
-                    if let Wanted::Unit(unit) = &self.wanted {
+                    // A missing one would be said to be opened until the next look.
+                    let unplugged = matches!(*self.state.lock().unwrap(), State::Waiting(_));
+                    if !unplugged && let Wanted::Unit(unit) = &self.wanted {
                         self.set(State::Opening(unit.clone()));
                     }
                     drop(phase);
-                    self.look()
+                    self.look_again()
                 }
                 (Ok(Event::UseMode(mode)), Phase::Streaming { stream, .. }) => {
                     self.mode = Some(mode);
@@ -509,11 +511,12 @@ impl<B: Bus> Worker<B> {
                         self.set(State::Opening(unit.clone()));
                     }
                     drop(stream);
-                    self.look()
+                    self.look_again()
                 }
+                // Another mode may have failed just now.
                 (Ok(Event::UseMode(mode)), Phase::Looking { .. }) => {
                     self.mode = Some(mode);
-                    self.look()
+                    self.look_again()
                 }
                 (Ok(Event::Ended(of, why)), Phase::Streaming { generation, stream })
                     if of == generation =>
@@ -564,7 +567,22 @@ impl<B: Bus> Worker<B> {
 
     /// Use the wanted device if it is there.
     fn look(&mut self) -> Phase {
+        let found = self.find();
+        self.go_on(found)
+    }
+
+    /// Like [`Worker::look`], right after the device was given back to the OS. The
+    /// state stays if it is missing then, which does not mean that it was unplugged:
+    /// macOS attaches it anew.
+    fn look_again(&mut self) -> Phase {
         match self.find() {
+            Err(State::Waiting(_)) => Phase::look_after(LOOK_EVERY),
+            found => self.go_on(found),
+        }
+    }
+
+    fn go_on(&mut self, found: Result<Unit, State>) -> Phase {
+        match found {
             Ok(unit) => self.open(unit),
             Err(state) => {
                 self.set(state);
