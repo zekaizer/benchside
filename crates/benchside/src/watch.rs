@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use device::bars::{Area, can_be};
-use ipc::{Ended, Gone, Region, Wait};
+use ipc::{Condition, Ended, Gone, Region, Wait};
 
 use crate::owner::{Frame, LOOK_EVERY, part};
 use crate::screen::{Image, around};
@@ -44,6 +44,15 @@ pub struct Reference {
 
 impl Watch {
     pub fn new(wait: &Wait) -> Result<Watch, String> {
+        // Not as long either: the time limit begins before the first picture is there.
+        if let Condition::Stable(ms)
+        | Condition::Settled { still_ms: ms, .. }
+        | Condition::Differs { still_ms: ms, .. } = wait.condition
+            && ms > 0
+            && ms >= wait.timeout_ms
+        {
+            return Err("the time to be stable for has to be shorter than --timeout".into());
+        }
         let everywhere = || Part {
             region: None,
             tolerance: wait.tolerance,
@@ -393,6 +402,7 @@ pub fn until(
                     })
                 });
         }
+        let mut next = LOOK_EVERY;
         // What is there, and how long it has to stay.
         let (there, time) = match (goal, now) {
             (Goal::Settled { still, .. }, _) => (changed, *still),
@@ -404,7 +414,11 @@ pub fn until(
         match now {
             Some(_) if there && time.is_zero() => return Ok(Ended::Met),
             Some(now) if !time.is_zero() => {
-                if rest.look(watch, now) >= time && there {
+                let rested = rest.look(watch, now);
+                if rested < time {
+                    // Not later: a cursor can blink soon after that.
+                    next = LOOK_EVERY.min(time - rested);
+                } else if there {
                     return Ok(Ended::Met);
                 }
             }
@@ -432,7 +446,7 @@ pub fn until(
                 },
             });
         }
-        thread::sleep(left.min(LOOK_EVERY));
+        thread::sleep(left.min(next));
     }
 }
 
@@ -440,7 +454,7 @@ pub fn until(
 mod tests {
     use super::*;
     use crate::screen::tests::plain;
-    use ipc::{Condition, Keep, Watched};
+    use ipc::{Keep, Watched};
 
     const SHORT: Duration = Duration::from_millis(200);
     const LONG: Duration = Duration::from_secs(20);
@@ -463,6 +477,40 @@ mod tests {
         look: impl FnMut() -> Result<Option<Seen>, String>,
     ) -> Result<Ended, String> {
         super::until(goal, watch, timeout, &|| false, look)
+    }
+
+    #[test]
+    fn a_time_to_be_stable_that_is_as_long_as_the_time_limit_is_refused() {
+        let made = |condition, timeout_ms| {
+            let wait = Wait {
+                condition,
+                timeout_ms,
+                ..wait(vec![], vec![], 0.0)
+            };
+            Watch::new(&wait).is_ok()
+        };
+        for (still_ms, timeout_ms, possible) in [
+            (999, 1000, true),
+            (1000, 1000, false),
+            (1001, 1000, false),
+            (0, 0, true),
+        ] {
+            for condition in [
+                Condition::Stable(still_ms),
+                Condition::Settled {
+                    still_ms,
+                    within_ms: None,
+                },
+                Condition::Differs {
+                    png: vec![],
+                    still_ms,
+                    whole: false,
+                },
+            ] {
+                let of = format!("{condition:?} within {timeout_ms}");
+                assert_eq!(made(condition, timeout_ms), possible, "{of}");
+            }
+        }
     }
 
     #[test]
@@ -554,11 +602,7 @@ mod tests {
                 data[at as usize * 2] = if white.contains(&(x, y)) { 235 } else { 16 };
             }
         }
-        Frame {
-            data,
-            width,
-            height,
-        }
+        Frame { data, width }
     }
 
     fn png(frame: &Frame, area: Area) -> Vec<u8> {
@@ -771,6 +815,18 @@ mod tests {
     }
 
     #[test]
+    fn a_rest_that_is_only_a_bit_longer_than_asked_for_is_long_enough() {
+        // As between two changes of the cursor on a Linux text console.
+        let (still, every) = (Duration::from_millis(155), 199);
+        let begun = Instant::now();
+        let blinking = || grey((begun.elapsed().as_millis() / every % 2 * 200) as u8);
+        assert_eq!(
+            until(&Goal::Stable(still), &all(0.0), LONG, blinking),
+            Ok(Ended::Met)
+        );
+    }
+
+    #[test]
     fn waits_until_the_screen_has_changed_and_stays_the_same() {
         let goal = || Goal::Settled {
             before: grey(0).unwrap(),
@@ -884,7 +940,6 @@ mod tests {
             Frame {
                 data,
                 width: whole.width,
-                height: whole.height,
             }
         };
         let changed = |wait: &Wait, white: &[Area]| {

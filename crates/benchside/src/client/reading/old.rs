@@ -16,6 +16,8 @@ pub struct Old {
     /// The last picture.
     last: Rc<Scene>,
     texts: Vec<Text>,
+    /// Where a picture was not like the one before it.
+    changed: Vec<Area>,
 }
 
 /// A picture of the target.
@@ -44,6 +46,7 @@ impl Old {
         Old {
             texts: found.into_iter().map(|f| Text::new(f, &last)).collect(),
             last,
+            changed: vec![],
         }
     }
 
@@ -54,8 +57,14 @@ impl Old {
         seen.map(|t| t.found).collect()
     }
 
-    /// What of `found` is new in the next picture.
-    pub fn look(&mut self, picture: RgbImage, lines: Vec<Piece>, found: Vec<Found>) -> Vec<Found> {
+    /// What of `found` is new in the next picture. `changed`: where that is not like the last.
+    pub fn look(
+        &mut self,
+        picture: RgbImage,
+        lines: Vec<Piece>,
+        found: Vec<Found>,
+        changed: &[Region],
+    ) -> Vec<Found> {
         let mut now = Scene::new(picture, lines);
         if now.picture.dimensions() != self.last.picture.dimensions() {
             self.texts.clear();
@@ -72,7 +81,19 @@ impl Old {
                 .or_insert_with(up);
             text.y = i64::from(text.found.region.y) - *up;
         }
-        let is_old = |f: &Found| self.texts.iter().any(|t| t.is_at(&f.region));
+        for new in changed.iter().map(area_of) {
+            let last = (new.right() - 1, new.bottom() - 1);
+            let mut known = self.changed.iter();
+            if !known.any(|c| c.holds((new.x, new.y)) && c.holds(last)) {
+                self.changed.push(new);
+            }
+        }
+        // Where nothing has changed it was missed before, or is read at a bit another place.
+        let has_changed = |f: &Found| {
+            let place = area_of(&f.region);
+            self.changed.iter().any(|c| c.touches(&place))
+        };
+        let is_old = |f: &Found| !has_changed(f) || self.texts.iter().any(|t| t.is_at(&f.region));
         let (old, new): (Vec<Found>, Vec<Found>) = found.into_iter().partition(is_old);
         self.texts.retain(|t| {
             !old.iter().any(|f| t.is_at(&f.region))

@@ -7,7 +7,7 @@ use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::{Client, Error, Owner};
+use crate::{About, Client, Error, Owner};
 
 #[cfg(unix)]
 mod unix;
@@ -28,18 +28,25 @@ const RETRY_AFTER: Duration = Duration::from_millis(100);
 /// The longest wait for owners to answer a greeting. Longer than Windows waits
 /// for a pipe that is busy.
 const ANSWER_WITHIN: Duration = Duration::from_secs(3);
+/// The longest wait for the others once an owner that is looked for has answered.
+/// One that does not hang takes some milliseconds.
+const OTHERS_WITHIN: Duration = Duration::from_millis(300);
 
 /// Greet every owner that runs for this user. They come as they answer, and
-/// at last an error for each that did not in time.
-pub fn owners() -> io::Result<impl Iterator<Item = Result<Client<Stream>, Error>>> {
-    greet(&Place::of_user()?, ANSWER_WITHIN)
+/// at last an error for each that did not in time. Once one is `found`, the others
+/// have little time left. They still count, as two devices can have one serial number.
+pub fn owners(
+    found: impl Fn(&About) -> bool,
+) -> io::Result<impl Iterator<Item = Result<Client<Stream>, Error>>> {
+    greet(&Place::of_user()?, ANSWER_WITHIN, found)
 }
 
-fn greet(
+fn greet<F: Fn(&About) -> bool>(
     place: &Place,
     within: Duration,
-) -> io::Result<impl Iterator<Item = Result<Client<Stream>, Error>> + use<>> {
-    let until = Instant::now() + within;
+    found: F,
+) -> io::Result<impl Iterator<Item = Result<Client<Stream>, Error>> + use<F>> {
+    let mut until = Instant::now() + within;
     let (answers, inbox) = mpsc::channel();
     let mut silent = Vec::new();
     for owner in place.owners()? {
@@ -68,6 +75,9 @@ fn greet(
             match inbox.recv_timeout(left) {
                 Ok((process, answer)) => {
                     silent.retain(|p| *p != process);
+                    if matches!(&answer, Some(Ok(client)) if found(client.about())) {
+                        until = until.min(Instant::now() + OTHERS_WITHIN);
+                    }
                     if answer.is_some() {
                         return answer;
                     }
@@ -138,13 +148,13 @@ impl Drop for Server {
 mod tests {
     use super::*;
     use crate::{
-        About, Acted, Condition, Ended, Gone, Keep, Mode, Modes, Picture, PictureChange, Region,
+        Acted, Condition, Ended, Gone, Keep, Mode, Modes, Picture, PictureChange, Region,
         Screenshot, Step, VERSION, Wait, Waited, WantedMode,
     };
 
     static GONE: AtomicBool = AtomicBool::new(false);
 
-    struct Numbered(u32);
+    pub struct Numbered(pub u32);
 
     impl Owner for Numbered {
         fn about(&self) -> About {
@@ -210,7 +220,8 @@ mod tests {
     }
 
     fn clients(place: &Place) -> impl Iterator<Item = Client<Stream>> {
-        greet(place, ANSWER_WITHIN).unwrap().map(Result::unwrap)
+        let answers = greet(place, ANSWER_WITHIN, |_| false).unwrap();
+        answers.map(Result::unwrap)
     }
 
     fn found(place: &Place) -> Vec<u32> {
@@ -233,7 +244,7 @@ mod tests {
         let place = Place::for_test("silent");
         // Takes connections, and nobody reads from them.
         let _listener = place.listen().unwrap();
-        let answers = greet(&place, Duration::from_millis(200)).unwrap();
+        let answers = greet(&place, Duration::from_millis(200), |_| false).unwrap();
         let (tell, told) = mpsc::channel();
         thread::spawn(move || tell.send(answers.map(|a| a.map(|_| ())).collect::<Vec<_>>()));
         let answers = told.recv_timeout(Duration::from_secs(5));
@@ -251,7 +262,7 @@ mod tests {
         let place = Place::for_test("busy");
         let _listener = place.listen().unwrap();
         let _first = place.owners().unwrap()[0].connect().unwrap();
-        let answers: Vec<_> = greet(&place, ANSWER_WITHIN).unwrap().collect();
+        let answers: Vec<_> = greet(&place, ANSWER_WITHIN, |_| false).unwrap().collect();
         assert!(matches!(answers[..], [Err(Error::Silent { .. })]));
     }
 

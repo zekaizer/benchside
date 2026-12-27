@@ -2,7 +2,7 @@
 //! because the owner may be root and its clients are not, so that their
 //! temporary directories differ.
 
-use std::fs::{self, DirBuilder, Metadata};
+use std::fs::{self, DirBuilder, File, Metadata};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, lchown};
 use std::os::unix::io::AsRawFd;
@@ -66,6 +66,10 @@ impl Place {
             Err(e) => return Err(e),
         }
         self.check()?;
+        // Or another one that starts would remove the same socket, or ours before
+        // it listens. Not every file system has locks: there it goes without.
+        let directory = File::open(&self.directory)?;
+        let _ = directory.lock();
         for path in self.sockets()? {
             // Left behind by an owner that was killed.
             if let Err(e) = UnixStream::connect(&path)
@@ -168,7 +172,14 @@ impl Drop for Place {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
     use super::*;
+    use crate::Error;
+    use crate::local::tests::Numbered;
+    use crate::local::{Server, greet};
 
     #[test]
     fn a_directory_open_to_others_is_not_used() {
@@ -210,5 +221,48 @@ mod tests {
         assert!(owners.len() == 1 && owners[0].connect().is_ok());
         drop(listener);
         assert_eq!(place.sockets().unwrap(), [] as [PathBuf; 0]);
+    }
+
+    #[test]
+    fn owners_that_start_at_once_clear_away_the_same_sockets() {
+        let place = Place::for_test("at-once");
+        drop(place.listen().unwrap());
+        for _ in 0..20 {
+            for process in 1..=30 {
+                let stale = place.directory.join(format!("{process}.sock"));
+                drop(UnixListener::bind(stale).unwrap());
+            }
+            let start = Barrier::new(2);
+            let listen = || {
+                start.wait();
+                place.listen().map(drop).map_err(|e| e.kind())
+            };
+            let ended = thread::scope(|s| {
+                let both = [s.spawn(listen), s.spawn(listen)];
+                both.map(|t| t.join().unwrap())
+            });
+            // In one process both have the same name.
+            let fine = [Ok(()), Err(io::ErrorKind::AddrInUse)];
+            assert!(ended.iter().all(|e| fine.contains(e)), "{ended:?}");
+        }
+    }
+
+    #[test]
+    fn once_the_owner_looked_for_has_answered_the_others_get_little_time() {
+        let place = Place::for_test("others");
+        let _server = Server::at(&place, Arc::new(Numbered(5))).unwrap();
+        // As if of another process, which hangs.
+        let path = place.directory.join("1.sock");
+        let _hangs = UnixListener::bind(&path).unwrap();
+        let begun = Instant::now();
+        let answers = greet(&place, Duration::from_secs(3), |a| a.pid == 5).unwrap();
+        let answers: Vec<_> = answers.map(|a| a.map(|c| c.about().pid)).collect();
+        let took = begun.elapsed();
+        fs::remove_file(&path).unwrap();
+        assert!(
+            matches!(answers[..], [Ok(5), Err(Error::Silent { process: 1 })]),
+            "{answers:?}"
+        );
+        assert!(took < Duration::from_secs(2), "{took:?}");
     }
 }

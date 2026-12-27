@@ -166,6 +166,8 @@ fn download(file: &File) -> Result<Vec<u8>, String> {
     let program = "curl";
     let mut curl = Command::new(program);
     curl.args(["--fail", "--location", "--silent", "--show-error"])
+        // Or what the user's .curlrc has for the end of an answer comes with the file.
+        .args(["--write-out", ""])
         .args(["--proto", "=https", "--connect-timeout", "30"])
         // Gives up after a minute in which next to nothing came.
         .args(["--speed-limit", "100", "--speed-time", "60"])

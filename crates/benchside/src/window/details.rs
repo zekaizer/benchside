@@ -1,8 +1,7 @@
 //! The detailed diagnostics: every value and event, in a window of its own, and
 //! the report with the same content.
 
-use std::fs::File;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -46,6 +45,8 @@ const REMEDY_WIDTH: f32 = 230.0;
 #[derive(Clone)]
 pub struct Details {
     history: Arc<Mutex<History>>,
+    /// Of the last stream that ended, for the report.
+    before: Arc<Mutex<Option<History>>>,
     events: Log,
     window: Arc<Mutex<Window>>,
 }
@@ -85,9 +86,15 @@ impl Details {
     pub fn new(history: Arc<Mutex<History>>, events: Log) -> Details {
         Details {
             history,
+            before: Arc::default(),
             events,
             window: Arc::default(),
         }
+    }
+
+    /// The history of a stream that has `ended`.
+    pub fn keep_before(&self, ended: History) {
+        *self.before.lock().unwrap() = Some(ended);
     }
 
     fn window(&self) -> MutexGuard<'_, Window> {
@@ -129,20 +136,20 @@ impl Details {
     }
 
     /// Never writes over another file.
-    fn save_in(&self, directory: &Path) -> io::Result<PathBuf> {
+    pub(super) fn save_in(&self, directory: &Path) -> io::Result<PathBuf> {
         let time = SystemTime::now().duration_since(UNIX_EPOCH);
         let seconds = time.map_or(0, |t| t.as_secs());
-        let path = directory.join(format!("benchside-report-{seconds}.json"));
+        let name = format!("benchside-report-{seconds}");
         let report = serde_json::json!({
             "build": BUILD,
             "system": std::env::consts::OS,
             "architecture": std::env::consts::ARCH,
             "history": &*self.history.lock().unwrap(),
+            "before": &*self.before.lock().unwrap(),
             "events": self.events.events(),
         });
         let report = serde_json::to_vec(&report)?;
-        files::as_user(|| File::create_new(&path)?.write_all(&report))?;
-        Ok(path)
+        files::as_user(|| files::add(directory, &name, "json", &report))
     }
 
     /// How the last saving went.
@@ -598,6 +605,7 @@ fn decimal(v: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
     use std::time::{Duration, Instant};
 
     use diag::Snapshot;
@@ -689,6 +697,21 @@ mod tests {
             details.save_in(&directory).is_err(),
             "there is no directory"
         );
+    }
+
+    #[test]
+    fn a_report_that_is_saved_again_at_once_gets_a_file_of_its_own() {
+        let recorder = Recorder::new(Instant::now(), tracing::Level::INFO, 0, 5, None);
+        let details = Details::new(Arc::new(Mutex::new(history())), recorder.log());
+        let name = format!("benchside-reports-{}", std::process::id());
+        let directory = std::env::temp_dir().join(name);
+        std::fs::create_dir(&directory).unwrap();
+        // As a double click does. Three are never in three different seconds.
+        let saved = [(); 3].map(|()| details.save_in(&directory).map_err(|e| e.to_string()));
+        let files = std::fs::read_dir(&directory).unwrap().count();
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert!(saved.iter().all(Result::is_ok), "{saved:?}");
+        assert_eq!(files, 3);
     }
 
     #[test]

@@ -33,8 +33,6 @@ mod view;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
-use ctrlc::set_handler as on_stop;
 use device::bars::Area;
 use device::{Device, Handle, Live, NOT_ADJUSTABLE, Notify, State, Unit, Wanted};
 use diag::events::{Log, Sink};
@@ -49,7 +47,7 @@ use ipc::local::Server;
 
 use about::About;
 use bar::Status;
-use controls::Controls;
+use controls::{Controls, GIVE_BACK};
 use diagnostics::Diagnostics;
 use dot::Dot;
 use grip::Grip;
@@ -67,6 +65,8 @@ use crate::console::on_stop;
 use crate::files;
 use crate::gate::Gate;
 use crate::owner::Owner;
+#[cfg(unix)]
+use crate::process::on_stop;
 use crate::settings::{Keeper, Scope, Settings};
 use crate::values::Values;
 
@@ -146,6 +146,8 @@ struct App {
     trail: Trail,
     /// How to get the bar back in fullscreen.
     hint: Brief,
+    /// How to get the mouse back.
+    locked: Brief,
     /// That nothing reaches the target.
     trouble: Brief,
     grip: Grip,
@@ -179,6 +181,7 @@ impl App {
     ) -> App {
         cc.egui_ctx.set_fonts(fonts::definitions());
         theme::apply(&cc.egui_ctx);
+        controls::disable_shortcuts(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         let repaint = repaints(ctx);
         let settings = keeper.settings();
@@ -244,6 +247,7 @@ impl App {
             reveal: Reveal::default(),
             trail: Trail::default(),
             hint: Brief::default(),
+            locked: Brief::default(),
             trouble: Brief::default(),
             grip: Grip::at(0.5),
             typing,
@@ -440,7 +444,7 @@ impl App {
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        self.controls.take(ctx, raw);
+        self.controls.take(ctx, raw, self.typing.is_busy());
     }
 
     /// Also runs while the window is hidden.
@@ -457,10 +461,13 @@ impl eframe::App for App {
             self.title = title;
         }
         self.holder.follow(&state);
-        let stream = match state {
-            State::Live(live) => Some(live.generation),
+        let live = match &state {
+            State::Live(l) => Some(&**l),
             _ => None,
         };
+        // Not in `ui`: the target is heard while the window is hidden too.
+        self.speaker.follow(live);
+        let stream = live.map(|l| l.generation);
         let values = &self.values;
         let sample = |now: &mut Snapshot| values.sample(now);
         if self.diagnostics.follow(Instant::now(), stream, sample) {
@@ -479,12 +486,12 @@ impl eframe::App for App {
         let gpu = frame.wgpu_render_state().expect("eframe runs on wgpu");
         self.follow(live, gpu);
         self.recall(ui.ctx(), live);
-        self.speaker.follow(live);
         let status = live.map(|l| self.status(l));
         let live_status = live.zip(status.as_ref());
         let fullscreen = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let now = Instant::now();
         let hint = self.hint.left(fullscreen, now);
+        let locked = self.locked.left(status == Some(Status::Locked), now);
         let troubled = status.as_ref().is_some_and(Status::keeps_input_away);
         let trouble = self.trouble.left(troubled, now);
         if let Some(left) = trouble {
@@ -507,8 +514,11 @@ impl eframe::App for App {
                                 title_edge(ui, bar.response.rect);
                             }
                         });
+                } else if let Some(left) = locked {
+                    tell(ui, GIVE_BACK.hint);
+                    ui.ctx().request_repaint_after(left);
                 } else if let Some(left) = hint {
-                    how_to_get_the_bar(ui);
+                    tell(ui, "Rest the pointer at the top edge to get the bar back");
                     ui.ctx().request_repaint_after(left);
                 }
             }
@@ -657,13 +667,12 @@ fn no_signal(ui: &Ui, picture: Rect, reached: bool) {
     painter.galley(Pos2::new(picture.center().x, below), detail, p.muted);
 }
 
-/// Over the picture in fullscreen. Only painted, so it keeps nothing from the
-/// target.
-fn how_to_get_the_bar(ui: &Ui) {
+/// Over the picture while there is no bar. Only painted, so it keeps nothing from
+/// the target.
+fn tell(ui: &Ui, text: &str) {
     let p = Palette::of(ui);
-    let text = "Rest the pointer at the top edge to get the bar back";
     let font = TextStyle::Body.resolve(ui.style());
-    let layer = LayerId::new(Order::Foreground, Id::unique("how to get the bar"));
+    let layer = LayerId::new(Order::Foreground, Id::unique("told"));
     let painter = ui.ctx().layer_painter(layer);
     let text = painter.layout_no_wrap(text.into(), font, p.text);
     let top = ui.max_rect().center_top() + Vec2::new(0.0, 16.0);

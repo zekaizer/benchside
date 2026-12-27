@@ -1,12 +1,35 @@
 //! Files of the user. Under `sudo` that is the one who ran it, not root.
 
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 pub use unix::{as_user, home, pictures, show};
 #[cfg(windows)]
 pub use windows::{as_user, home, pictures, show};
+
+/// Write `data` to a new file in `directory`: to `name`, or with a number behind
+/// it if that is there. A failure leaves no file.
+pub fn add(directory: &Path, name: &str, extension: &str, data: &[u8]) -> io::Result<PathBuf> {
+    let mut number = 1;
+    loop {
+        let path = directory.join(match number {
+            1 => format!("{name}.{extension}"),
+            n => format!("{name}-{n}.{extension}"),
+        });
+        match File::create_new(&path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => number += 1,
+            file => {
+                let written = file?.write_all(data);
+                if written.is_err() {
+                    let _ = fs::remove_file(&path);
+                }
+                return written.map(|()| path);
+            }
+        }
+    }
+}
 
 #[cfg(windows)]
 mod windows {

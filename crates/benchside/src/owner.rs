@@ -59,13 +59,6 @@ impl Owner {
     fn prepare(&self, wait: &Wait, from: Option<Instant>) -> Result<Prepared, String> {
         let timeout = Duration::from_millis(wait.timeout_ms);
         let watch = Watch::new(wait)?;
-        if let Condition::Stable(ms)
-        | Condition::Settled { still_ms: ms, .. }
-        | Condition::Differs { still_ms: ms, .. } = wait.condition
-            && ms > wait.timeout_ms
-        {
-            return Err("the time to be stable for is longer than the time limit".into());
-        }
         // The target can change its mode while the one who waits reads the picture.
         let goes_on = matches!(wait.condition, Condition::Differs { whole: true, .. });
         if !goes_on
@@ -139,14 +132,8 @@ impl Owner {
         let mut last = None;
         let look = || {
             let (frame, picture) = self.look()?;
-            let whole = Area {
-                x: 0,
-                y: 0,
-                width: frame.width,
-                height: frame.height,
-            };
             // It may fit again once the target changes its mode.
-            if !watch.fits(whole) {
+            if !watch.fits(picture) {
                 return Err(outside(picture));
             }
             let seen = watch.see(&frame, picture)?;
@@ -165,15 +152,7 @@ impl Owner {
                     Goal::Matches(_) | Goal::Stable(_) => vec![],
                 };
             }
-            let area = match keep {
-                Keep::Nothing => None,
-                Keep::Picture => Some(picture),
-                Keep::Part(r) => Some(part(picture, Some(r)).ok_or_else(|| outside(picture))?),
-                Keep::Changed => changed
-                    .first()
-                    .and_then(|a| part(picture, Some(region_of(*a)))),
-            };
-            kept = area
+            kept = area_to_keep(keep, picture, &changed)?
                 .map(|area| shot(&frame, picture, area, shrink))
                 .transpose()?;
         }
@@ -255,7 +234,6 @@ struct Prepared {
 pub struct Frame {
     pub data: Vec<u8>,
     pub width: u32,
-    pub height: u32,
 }
 
 /// A copy of the newest frame, unless the video has stopped. Waits for the
@@ -274,12 +252,8 @@ pub fn newest(picture: &device::picture::Picture, from: Option<Instant>) -> Resu
         .ok_or("no video arrives from the device")?
         .data
         .clone();
-    let (width, height) = picture.size();
-    Ok(Frame {
-        data,
-        width,
-        height,
-    })
+    let (width, _) = picture.size();
+    Ok(Frame { data, width })
 }
 
 impl ipc::Owner for Owner {
@@ -392,7 +366,8 @@ impl ipc::Owner for Owner {
         }
         let before = self.device.picture_settings();
         let new = changed(before, change);
-        if new != before {
+        // Also what is set already: the chip may have refused it.
+        if change != PictureChange::default() {
             let set = self.device.set_picture_settings(new).recv();
             set.map_err(|_| "the device is no longer in use")??;
         }
@@ -522,6 +497,18 @@ fn shot(frame: &Frame, picture: Area, area: Area, shrink: u32) -> Result<Screens
         picture: region_of(picture),
         png: png.map_err(|e| e.to_string())?,
     })
+}
+
+/// What `keep` asks for of `picture`, in the frame.
+fn area_to_keep(keep: Keep, picture: Area, changed: &[Area]) -> Result<Option<Area>, String> {
+    let region = match keep {
+        Keep::Nothing => return Ok(None),
+        Keep::Picture => None,
+        Keep::Part(region) => Some(region),
+        Keep::Changed => changed.first().copied().map(region_of),
+    };
+    let area = part(picture, region).ok_or_else(|| outside(picture))?;
+    Ok(Some(area))
 }
 
 /// `region` of `picture`, in the frame; nothing if it does not fit.
@@ -730,6 +717,19 @@ mod tests {
         ] {
             assert_eq!(part(PICTURE, Some(bad)), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_whole_picture_is_kept_if_nothing_changed() {
+        let kept = |changed: &[Area]| area_to_keep(Keep::Changed, PICTURE, changed).unwrap();
+        let changed = Area {
+            x: 10,
+            y: 20,
+            width: 30,
+            height: 40,
+        };
+        assert_eq!(kept(&[changed]), Some(Area { x: 138, ..changed }));
+        assert_eq!(kept(&[]), Some(PICTURE));
     }
 
     #[test]

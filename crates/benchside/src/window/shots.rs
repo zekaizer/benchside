@@ -1,7 +1,6 @@
 //! Saves the target's picture as a file, or copies it to the clipboard.
 
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -144,30 +143,11 @@ fn save(
     let directory = directory.ok_or("there is no folder for pictures")?;
     let png = cut(picture, area)?.png();
     let png = png.map_err(|e| e.to_string())?;
-    files::as_user(|| write(directory, name, &png))
-        .map_err(|e| format!("cannot write to {}: {e}", directory.display()))
-}
-
-/// To `name`, or with a number behind it if that is there.
-fn write(directory: &Path, name: &str, png: &[u8]) -> io::Result<PathBuf> {
-    fs::create_dir_all(directory)?;
-    let mut number = 1;
-    loop {
-        let path = directory.join(match number {
-            1 => format!("{name}.png"),
-            n => format!("{name}-{n}.png"),
-        });
-        match File::create_new(&path) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => number += 1,
-            file => {
-                let written = file?.write_all(png);
-                if written.is_err() {
-                    let _ = fs::remove_file(&path);
-                }
-                return written.map(|()| path);
-            }
-        }
-    }
+    let written = files::as_user(|| {
+        fs::create_dir_all(directory)?;
+        files::add(directory, name, "png", &png)
+    });
+    written.map_err(|e| format!("cannot write to {}: {e}", directory.display()))
 }
 
 /// `time`: year, month, day, hour, minute, second.
@@ -227,7 +207,6 @@ mod tests {
         let place = std::env::temp_dir().join(name);
         let directory = place.join("Benchside");
         let (mut publisher, picture) = device::picture::channel(16, 8);
-        publisher.publish(&mut vec![128; 16 * 8 * 2]);
         let area = Area {
             x: 4,
             y: 0,
@@ -236,6 +215,8 @@ mod tests {
         };
         let mut files = Vec::new();
         for _ in 0..2 {
+            // One that is a second old is not saved.
+            publisher.publish(&mut vec![128; 16 * 8 * 2]);
             let mut shots = Shots::new(Some(directory.clone()), Arc::new(|| {}));
             shots.save(picture.clone(), area, Some("A1"));
             let News::Saved(file) = wait(&mut shots) else {

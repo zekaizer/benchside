@@ -655,20 +655,24 @@ mod tests {
     #[test]
     fn relevel_returns_once_frames_have_the_levels() {
         let (mut publisher, p) = channel(W, H);
-        let (done, changed) = std::sync::mpsc::channel();
+        publisher.publish(&mut grey(1));
         let seen = p.clone();
         let waiting = std::thread::spawn(move || {
-            p.relevel(&bright(1, 128), || done.send(())).unwrap();
-            p.received()
+            let frames = || p.newest.lock().unwrap().seq;
+            let mut before = 0;
+            let change = || {
+                before = frames();
+                Ok::<_, ()>(())
+            };
+            p.relevel(&bright(1, 128), change).unwrap();
+            (before, frames())
         });
-        publisher.publish(&mut grey(1));
-        changed.recv().unwrap();
-        let before = seen.received();
         while !waiting.is_finished() {
             publisher.publish(&mut grey(2));
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(waiting.join().unwrap() >= before + RELEVELLED);
+        let (before, after) = waiting.join().unwrap();
+        assert!(after >= before + RELEVELLED, "{before}, then {after}");
         // No frames: it does not wait for ever.
         let asked = Instant::now();
         seen.relevel(&bright(2, 128), || Ok::<_, ()>(())).unwrap();

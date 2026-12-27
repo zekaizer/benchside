@@ -64,12 +64,13 @@ target may be lost.
 ## See what an input did
 
 The picture shows what an input did about 0.1 s after the command has ended, and a
-`screenshot` waits for that. Slower programs need more: `--wait 300ms` behind `key`, `type`
-or `mouse` ends the command once the picture has changed and then stayed the same for
-300 ms. That is longer than the delay and shorter than the blinking of a cursor. It
-ends with 1 if the input was sent and nothing changed within 3 s, or the picture
-did not come to rest within `--timeout`; the standard error then tells which, and where
-the picture still moves. The options of `wait` below go with it too.
+`screenshot` waits for that. Slower programs need more: `--wait 300ms` behind `key`,
+`type` or `mouse` ends the command once the picture has changed and then stayed the same
+for 300 ms. That is longer than the delay and shorter than the blinking of a cursor,
+except on a Linux text console, where it changes every 200 ms: use `--wait 150ms`
+there. The command ends with 1 if the input was sent and nothing changed within 3 s, or
+the picture did not come to rest within `--timeout`; the standard error then tells which,
+and where the picture last changed. The options of `wait` below go with it too.
 
 It prints where the picture changed, up to eight parts with the largest first, as
 `--region` takes them. `--save now.png --crop` saves only the first of them:
@@ -79,6 +80,10 @@ It prints where the picture changed, up to eight parts with the largest first, a
 9,732,529,294
 ```
 
+The target's pointer is in the picture too: a click at another place ends with 0 also if
+only the pointer moved. After a `mouse move` to that place, `mouse click --wait 300ms`
+tells what the click did.
+
 ## Keys and text
 
 `benchside key --help` lists the names of the keys. Keys are typed as they are, so a
@@ -87,9 +92,11 @@ target that is set to another language than English writes something else.
 does not go off, that is an error, and nothing is typed.
 Text with a character that a US keyboard does not have is an error, and none of it is
 typed. What `key --hold` or `mouse press` holds stays down after the command, until
-`release` or until Benchside ends. A command that fails leaves nothing down that it
-pressed. If Benchside crashes or is ended with `kill -9`, a key may stay down until it
-runs again, and a button until the next `mouse move`.
+`release` or `type`, which releases all before it starts, or until Benchside ends. If
+the target did not get the whole input, nothing stays down; if only the `--wait` behind
+it failed, as the standard error then tells, it does. If Benchside crashes or is ended
+with `kill -9`, a key may stay down until it runs again, and a button until the next
+`mouse move`.
 
 `benchside state` tells which lock keys are on at the target, as `input.caps_lock`,
 `input.num_lock` and `input.scroll_lock`; they count only while `input.target_connected`
@@ -98,13 +105,25 @@ is true. Without Num Lock `kp0` to `kp9` move the cursor on Windows, for example
 ## Wait for the screen
 
 What comes later than `--wait` can tell, such as the window of a program that starts
-slowly, is for `wait change`: it ends once the picture has changed since it began and then stayed the
-same for 300 ms. If the change could come before it begins, take a `screenshot` first
-and use `wait differ before.png --still 300ms`. Both print where, too.
+slowly, is for `wait change`: it ends once the picture has changed since it began and
+then stayed the same for 300 ms. Directly behind an input, that is what the input itself
+does, such as close a dialog. So let `--wait` see that first, and compare with its
+picture, which also misses nothing between the two commands:
+
+```sh
+./benchside key enter --wait 300ms --save before.png
+./benchside wait differ before.png --still 300ms
+```
+
+Both print where, too. If the window can be there before the first of them ends, wait
+for something in it, with `wait text` or `wait match`. Do so too where a cursor blinks,
+as on a Linux text console: that alone ends a `wait change`.
 
 Without a signal from the target, as while it restarts or sleeps, `screenshot` is an
-error, and a `wait` goes on until there is one. `key space --wait 1s` behind a target
-that sleeps ends once it shows something.
+error, and a `wait` goes on until there is one. If there is none when its time is over, it
+ends with 2, not with 1, and saves nothing. The signal counts as gone once the picture has
+been black for about 5 s: until then a `screenshot` is black, and `wait stable 2s` ends
+with 0. `key space --wait 300ms` behind a target that sleeps ends once it shows something.
 
 `--region` limits a `wait`, and a `screenshot`, to a part of the picture. A clock or a
 blinking cursor is a change too: `wait differ` would end at once and
@@ -189,8 +208,9 @@ What is read is a guess: 0 and O, or 1, l and I, are easily mixed up, and spaces
 `wait text` takes them as the same, leaves out spaces and upper or lower case, and takes
 what is nearly as likely as what was read, so one other letter may be in it. But the end
 of one word and the beginning of the next are not one word: `ok` is not found in
-`to keep`. Nor are letters within a word taken for a number, unless they could well be
-one: `100` is not found in `Looking`. It also
+`to keep`. Nor are two numbers one number: `100` is not found in `10 0`. Nor are letters
+within a word taken for a number, unless they could well be one: `100` is not found in
+`Looking`. It also
 finds a backslash on Korean Windows, which draws a ₩ that `text` prints as W or #.
 Do not rely on a number that `text` prints without looking at the picture.
 

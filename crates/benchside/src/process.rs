@@ -1,5 +1,7 @@
-//! What this process uses of the computer.
+//! This process: what it uses of the computer, and when it is told to end.
 
+#[cfg(unix)]
+use std::ptr;
 use std::time::Duration;
 
 use diag::{Sample, Snapshot};
@@ -20,6 +22,19 @@ impl Sample for Usage {
         out.rate("cpu_percent", "cpu_us", 1e-4);
         out.gauge("memory_mb", self.memory as f64 / f64::from(1 << 20));
     }
+}
+
+/// Call `stop` when this process is told to end. A hangup that is ignored, as
+/// under `nohup`, stays so. To be called once.
+#[cfg(unix)]
+pub fn on_stop(stop: impl FnMut() + Send + 'static) -> Result<(), ctrlc::Error> {
+    let mut hangup: libc::sigaction = unsafe { std::mem::zeroed() };
+    unsafe { libc::sigaction(libc::SIGHUP, ptr::null(), &mut hangup) };
+    ctrlc::set_handler(stop)?;
+    if hangup.sa_sigaction == libc::SIG_IGN {
+        unsafe { libc::sigaction(libc::SIGHUP, &hangup, ptr::null_mut()) };
+    }
+    Ok(())
 }
 
 /// `None` if the system does not tell.
@@ -89,6 +104,20 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hangup_that_nohup_ignores_stays_ignored() {
+        let set = |signal, action| unsafe { libc::signal(signal, action) };
+        let before = set(libc::SIGHUP, libc::SIG_IGN);
+        let handled = on_stop(|| {});
+        // What they do now, and back to what they did.
+        let hangup = set(libc::SIGHUP, before);
+        let others = [libc::SIGINT, libc::SIGTERM].map(|s| set(s, libc::SIG_DFL));
+        handled.unwrap();
+        assert_eq!(hangup, libc::SIG_IGN);
+        assert!(others.iter().all(|&o| o > libc::SIG_IGN), "{others:?}");
+    }
 
     #[test]
     fn work_costs_time_and_memory() {

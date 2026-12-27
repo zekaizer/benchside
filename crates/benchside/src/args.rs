@@ -342,8 +342,9 @@ pub enum WaitFor {
     /// this time
     ///
     /// Prints where, as --wait does. It is for what comes by itself, such as the
-    /// window of a program that starts slowly, behind the input that starts it. What
-    /// always moves, such as a clock, has to be left out with --ignore.
+    /// window of a program that starts slowly. Behind an input without --wait it ends
+    /// with what the input itself does. What always moves, such as a clock, has to be
+    /// left out with --ignore.
     Change {
         #[arg(default_value = "300ms", value_parser = duration)]
         time: Duration,
@@ -409,13 +410,13 @@ pub struct Then {
     ///
     /// Without it the command ends when the keyboard chip has the input, about 0.1 s
     /// before the picture shows what came of it. 300ms is longer than that and
-    /// shorter than the blinking of a cursor. --region, --ignore, --tolerance,
-    /// --timeout, --save, --save-region and --shrink go with it, as `benchside wait
-    /// --help` explains.
+    /// shorter than the blinking of a cursor; on a Linux text console use 150ms.
+    /// --region, --ignore, --tolerance, --timeout, --save, --save-region and --shrink
+    /// go with it, as `benchside wait --help` explains.
     ///
     /// The command ends with 1 after 3 s in which nothing changed, and tells so. A
     /// slow program may show its window only after the first change: wait for that
-    /// with `wait change` behind the input.
+    /// with a `wait change` behind this command.
     #[arg(long, value_name = "TIME", value_parser = duration)]
     pub wait: Option<Duration>,
     #[command(flatten)]
@@ -455,7 +456,7 @@ pub struct Parts {
 
 #[derive(Debug, Args)]
 pub struct Crop {
-    /// With --save: only the part that is printed first, not all of the picture
+    /// With --save: only the part that is printed first, or all of the picture if none is
     #[arg(long)]
     pub crop: bool,
 }
@@ -463,6 +464,8 @@ pub struct Crop {
 #[derive(Debug, Args)]
 pub struct Look {
     /// The longest time to wait, such as `500ms`, `10s` or `2m`
+    ///
+    /// A time that the picture has to stay the same for has to be shorter.
     #[arg(long, global = true, value_name = "TIME", default_value = "30s", value_parser = duration)]
     pub timeout: Duration,
     /// Save the picture that ended the wait as a PNG, or the last one when the

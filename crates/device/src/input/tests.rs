@@ -958,3 +958,36 @@ fn a_lock_key_is_seen_soon() {
     b.until("on", |s| matches!(s, State::Ready(i) if i.caps_lock));
     assert!(pressed.elapsed() < INFO_EVERY / 2);
 }
+
+#[test]
+fn a_text_right_after_a_caps_lock_key_is_typed_with_it_off_too() {
+    let b = Bench::new();
+    b.until_ready();
+    let text = crate::text::keystrokes("a").unwrap();
+    // The light still shows the state before the key.
+    for on in [true, false] {
+        b.line.0.lock().unwrap().sent.clear();
+        assert_eq!(b.input.send(chord(&[CAPS_LOCK])).wait(), Ok(()));
+        assert_eq!(b.input.send(text.clone()).wait(), Ok(()), "{on}");
+        let expected: &[u8] = match on {
+            true => &[CAPS_LOCK, CAPS_LOCK, 4, CAPS_LOCK],
+            false => &[CAPS_LOCK, 4],
+        };
+        assert_eq!(typed(&b), expected, "{on}");
+        assert_eq!(b.line.0.lock().unwrap().caps_lock, on);
+    }
+}
+
+#[test]
+fn the_locks_are_known_once_a_lock_key_is_taken() {
+    let b = Bench::new();
+    b.until_ready();
+    for on in [true, false] {
+        assert_eq!(b.input.send(chord(&[CAPS_LOCK])).wait(), Ok(()));
+        let state = b.input.state();
+        assert!(
+            matches!(state, State::Ready(i) if i.caps_lock == on),
+            "{on}: {state:?}"
+        );
+    }
+}

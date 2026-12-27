@@ -26,14 +26,16 @@ steps** under **Mouse** and click the picture: the mouse then belongs to the
 target until you press the right Ctrl key, or on a Mac the right Option key.
 
 **Send** has combinations that your own computer may keep for itself, like
-Ctrl+Alt+Del, Alt+Tab and Win+L, and a field for text. Win is Cmd on a Mac. The text
-is typed as on a US keyboard, so the target needs that layout. If Caps Lock is on at the
-target, it is turned off for the text and then on again.
+Ctrl+Alt+Del, Alt+Tab and Win+L, and a field for a line of text. Win is Cmd on a Mac.
+The text is typed as on a US keyboard, so the target needs that layout. If Caps Lock is
+on at the target, it is turned off for the text and then on again. Your own keys and
+mouse do not reach the target until the text is typed or you stop it.
 
 **Send** also shows which of the lock keys are on at the target, and a click on one turns
 it on or off. They can differ from those of your own keyboard.
 
-The keys of the numeric keypad arrive as those of the top row. The Hangul/English key
+The keys of the numeric keypad arrive as those of the main part of the keyboard. Two
+differ: the + arrives as itself, and the * does not arrive. The Hangul/English key
 arrives if your keyboard sends it as the right Alt key, which Korean Windows usually
 takes for it; one with a code of its own does not. `benchside key` can send
 all of these, see [Scripts](scripts.md).

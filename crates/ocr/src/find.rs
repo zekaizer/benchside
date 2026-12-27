@@ -23,6 +23,8 @@ const INK: u8 = 50;
 const INK_COLOUR: u8 = 80;
 /// More pixels in a row than any stroke has: an edge, a scroll bar or a bar.
 const STROKE: usize = 60;
+/// The most pixels across a scroll bar, which has arrows on it but no text.
+const SCROLL_BAR: usize = 30;
 /// Less high than this is no line.
 const LOW: usize = 5;
 /// Distances of lines.
@@ -287,7 +289,7 @@ pub fn spread(
 /// The pixels that belong to letters, by their brightness or also by their `colours`.
 /// These run into what is beside a letter, as a picture has fewer of them than pixels.
 pub fn ink(picture: &RgbImage, colours: bool) -> Vec<bool> {
-    let (width, height) = (picture.width() as usize, picture.height() as usize);
+    let width = picture.width() as usize;
     let brightness = brightness(picture);
     let behind = commonest(&brightness);
     let mut all: Vec<bool> = brightness
@@ -301,7 +303,28 @@ pub fn ink(picture: &RgbImage, colours: bool) -> Vec<bool> {
             *ink |= value.abs_diff(behind) > INK_COLOUR;
         }
     }
-    let mut ink = all.clone();
+    let mut ink = without_edges(&all, width);
+    // With a bar went the text on it: what is unlike the most of a row of the bar.
+    let mut on_bars = vec![false; all.len()];
+    for (y, row) in all.chunks(width).enumerate() {
+        for run in moved(runs(row, 1), y * width) {
+            if run.len() > SCROLL_BAR && ink[run.clone()].contains(&false) {
+                let bar = commonest(&brightness[run.clone()]);
+                for i in run {
+                    on_bars[i] = brightness[i].abs_diff(bar) > INK;
+                }
+            }
+        }
+    }
+    let on_bars = without_edges(&on_bars, width);
+    ink.iter_mut().zip(on_bars).for_each(|(ink, on)| *ink |= on);
+    ink
+}
+
+/// `all` of a picture that is `width` wide, without what is longer than a stroke.
+fn without_edges(all: &[bool], width: usize) -> Vec<bool> {
+    let height = all.len() / width;
+    let mut ink = all.to_vec();
     let mut strike = |count: usize, length: usize, at: &dyn Fn(usize, usize) -> usize| {
         for i in 0..count {
             let filled: Vec<bool> = (0..length).map(|j| all[at(i, j)]).collect();
@@ -509,6 +532,71 @@ pub mod tests {
             }
             assert!(plain(&picture), "{count}");
             assert_eq!(lines(&picture).len(), count as usize, "{count}");
+        }
+    }
+
+    fn fill(picture: &mut RgbImage, area: Area, colour: [u8; 3]) {
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                picture.put_pixel(x, y, image::Rgb(colour));
+            }
+        }
+    }
+
+    #[test]
+    fn the_arrows_of_a_scroll_bar_are_no_text() {
+        let mut picture = RgbImage::new(600, 400);
+        write(&mut picture, (4, 10), 12, 20);
+        fill(&mut picture, Area::between((574, 0), (600, 400)), [200; 3]);
+        for y in [6, 384] {
+            fill(
+                &mut picture,
+                Area::between((582, y), (592, y + 10)),
+                [90; 3],
+            );
+        }
+        assert_eq!(lines(&picture).len(), 1);
+    }
+
+    #[test]
+    fn a_line_on_a_button_is_found() {
+        let mut picture = RgbImage::from_pixel(600, 400, image::Rgb([24; 3]));
+        write(&mut picture, (40, 40), 12, 20);
+        fill(
+            &mut picture,
+            Area::between((200, 200), (380, 240)),
+            [233, 84, 32],
+        );
+        write(&mut picture, (240, 214), 12, 11);
+        assert!(plain(&picture));
+        let found = lines(&picture);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(inside(&found, text((40, 40), 12, 20)), 1, "{found:?}");
+        assert_eq!(inside(&found, text((240, 214), 12, 11)), 1, "{found:?}");
+    }
+
+    #[test]
+    fn lines_on_bars_that_touch_are_found() {
+        let red = [197, 15, 31];
+        // All of each line, and only its first word.
+        for widths in [[600, 330, 480, 200], [48; 4]] {
+            let mut picture = RgbImage::from_pixel(900, 400, image::Rgb([12; 3]));
+            let bars = (0..).map(|line| 100 + line * 20).zip(widths);
+            for (y, width) in bars.clone() {
+                fill(&mut picture, Area::between((0, y), (width, y + 20)), red);
+                write(&mut picture, (4, y + 4), 12, width / 8 - 1);
+                write(&mut picture, (width + 60, y + 4), 12, 20);
+            }
+            assert!(plain(&picture));
+            let found = lines(&picture);
+            for (y, width) in bars {
+                for text in [
+                    text((4, y + 4), 12, width / 8 - 1),
+                    text((width + 60, y + 4), 12, 20),
+                ] {
+                    assert_eq!(inside(&found, text), 1, "{text:?} in {found:?}");
+                }
+            }
         }
     }
 

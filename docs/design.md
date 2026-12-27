@@ -83,21 +83,27 @@ device is in use. A restart of Windows that is still needed is said there too.
 
 **Menus** hold what is done in one or two clicks: Send, Mouse, Sound, View,
 More. Send has the combinations that the system of this computer may keep for
-itself, the three lock keys, and a field for text. A lock key is marked while it is on
-at the target, and the menu stays open behind it to show that. While one is open, the target gets no mouse and no keys, so that the click
-that closes it does nothing there. It closes by itself after a combination of keys
-and after another way for the mouse to move, because the target is used next. The sound is off until it is turned on in its
-menu, and is not received before that. More has the
-other devices that are attached, if there are any: a click closes the one in use
-and opens that one. They are listed when the menu is opened. On Windows More also gives the device back to
-Windows, or sets it up again. It ends with About, a card in the
-middle of the window with the version, the build and the licence, and a button to copy
-the version. While it is
-open the target gets no keys and clicks. **The panel** holds what is changed
-while looking at the picture, or read for longer. It is beside the picture, 280
-wide, and its button opens and closes it. It has two tabs, the picture settings
-and the basic diagnostics, and opens with the one it had last. Without a picture
-only the diagnostics can be chosen.
+itself, the three lock keys, and a field for text. Until such a text is typed or
+stopped, the target gets no mouse and no other keys, because one in between
+would change what the rest of the text does. A lock key is marked while it is on
+at the target, and the menu stays open behind it to show that. While one is
+open, the target gets no mouse and no keys, so that the click that closes it
+does nothing there. For 0.3 seconds more it gets no click where the menu was, as
+that is the second one of a double click. It closes by itself after a
+combination of keys, after a text was typed to its end and after another way for
+the mouse to move, because the target is used next. The field for text is empty
+then: it may have had a password. A key that is still down from before is not
+the target's until it is pressed anew. The sound is off until it is turned on in
+its menu, and is not received before that. More has the other devices that are
+attached, if there are any: a click closes the one in use and opens that one.
+They are listed when the menu is opened. On Windows More also gives the device
+back to Windows, or sets it up again. It ends with About, a card in the middle
+of the window with the version, the build and the licence, and a button to copy
+the version. While it is open the target gets no keys and clicks. **The panel**
+holds what is changed while looking at the picture, or read for longer. It is
+beside the picture, 280 wide, and its button opens and closes it. It has two
+tabs, the picture settings and the basic diagnostics, and opens with the one it
+had last. Without a picture only the diagnostics can be chosen.
 
 The picture settings are those of the device: brightness, contrast, saturation, hue,
 sharpness, and the processing of the edges of colours. Two buttons set all of them:
@@ -112,7 +118,8 @@ and goes again, because the picture is of use without the input. On a Mac the pl
 the menu bar above the window counts as the top edge, and the menu bar itself does not
 come, because it would cover this one. How to get the bar back is
 said over the picture for 4 seconds when fullscreen starts, and in the tooltip of the
-Fullscreen button.
+Fullscreen button. How to get the mouse back is said there in the same way when it is
+locked, also with a hidden bar.
 
 **A hidden bar** is for a window that is only the picture. "Hide this bar" in the
 View menu turns it on and off. While the pointer is within 40 of the top, a
@@ -192,7 +199,8 @@ locked mouse shows no pointer.
 
 They are in `settings.json` in the settings folder of the user, which under
 `sudo` is the one who ran it. Several processes share the file, so each writes
-only what it changed. What a version does not know stays in it. A file that
+only what it changed, one after the other: who writes has a lock on the empty
+`settings.lock` beside it. What a version does not know stays in it. A file that
 makes no sense is renamed to `settings.broken.json`, and an event says so.
 
 ## Colours
@@ -334,5 +342,6 @@ and the events. Keys and clicks in this window do not go to the target.
   A frame that waited because the window was hidden does not count.
 
 "Save report", in both, writes the values of the last minute and the events to
-the downloads of the user as a JSON file. It has the serial number in it, and
-its hint says so.
+the downloads of the user as a JSON file. The values start again with every
+stream, so it also has those of the last minute of the stream before, where the
+trouble may have been. It has the serial number in it, and its hint says so.

@@ -12,6 +12,8 @@ pub fn keystrokes(text: &str) -> Result<Vec<Action>, char> {
 /// If there are letters, Caps Lock is off from the first to the last: who does not
 /// send all of them has to send [`Action::CapsLockBack`].
 pub fn strokes(text: &str) -> Result<Vec<Vec<Action>>, char> {
+    // Both together are one line break of Windows.
+    let text = text.replace("\r\n", "\n");
     let press = |usage, down| Action::Key { usage, down };
     let letters = text.contains(|c: char| c.is_ascii_alphabetic());
     let last = text.chars().count().saturating_sub(1);
@@ -99,6 +101,12 @@ mod tests {
         let typed = keystrokes("1!").unwrap();
         assert!(!typed.contains(&Action::CapsLockOff));
         assert!(!typed.contains(&Action::CapsLockBack));
+    }
+
+    #[test]
+    fn a_line_break_of_windows_is_one_enter() {
+        assert_eq!(keystrokes("a\r\nb\r\n"), keystrokes("a\nb\n"));
+        assert_eq!(keystrokes("a\rb"), Err('\r'));
     }
 
     #[test]

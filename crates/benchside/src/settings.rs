@@ -175,6 +175,17 @@ fn save(kept: &Mutex<Kept>, path: &Path) -> io::Result<()> {
         return Ok(());
     }
     let saved = files::as_user(|| {
+        if let Some(directory) = path.parent() {
+            fs::create_dir_all(directory)?;
+        }
+        // Or two processes at once would each write without the changes of the
+        // other. Not every file system has locks: there it is saved without.
+        let lock = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"));
+        let _held = lock.and_then(|file| file.lock().map(|()| file));
         let mut settings = read(path)?;
         merge(&mut settings, &changes);
         write(path, &settings)
@@ -217,9 +228,6 @@ fn read(path: &Path) -> io::Result<Value> {
 
 /// Replaces the file at once, so that no reader sees half of it.
 fn write(path: &Path, settings: &Value) -> io::Result<()> {
-    if let Some(directory) = path.parent() {
-        fs::create_dir_all(directory)?;
-    }
     let new = path.with_extension(format!("{}.new", std::process::id()));
     match fs::remove_file(&new) {
         // Left behind by a process that was killed.
@@ -430,7 +438,7 @@ mod tests {
         assert_eq!(settings.get::<Look>(Scope::App), DARK);
         assert_eq!(settings.get::<Look>(Scope::Device("A/1")), DOUBLE);
         assert_eq!(settings.get::<Look>(Scope::Device("B")), Look::default());
-        assert_eq!(place.names(), ["settings.json"]);
+        assert_eq!(place.names(), ["settings.json", "settings.lock"]);
     }
 
     #[test]
@@ -452,7 +460,8 @@ mod tests {
         let place = Place::new("soon");
         let keeper = place.open();
         keeper.settings().set(Scope::App, &DARK);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // The disk of a busy computer can take many seconds for it.
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !place.file().exists() {
             assert!(Instant::now() < deadline, "nothing was written");
             thread::sleep(Duration::from_millis(20));
@@ -466,7 +475,7 @@ mod tests {
         let keeper = place.open();
         keeper.settings().set(Scope::App, &Look::default());
         drop(keeper);
-        assert!(!place.file().exists());
+        assert!(!place.0.exists());
     }
 
     #[test]
@@ -485,6 +494,34 @@ mod tests {
             "devices": {"A": {"dark": true}, "B": {"size": "double"}},
         });
         assert_eq!(place.read(), expected);
+    }
+
+    #[test]
+    fn what_another_process_saves_meanwhile_stays() {
+        let place = Place::new("meanwhile");
+        place.write("{}");
+        // The other one has read the file and is about to write it.
+        let other = File::create(place.file().with_extension("lock")).unwrap();
+        other.lock().unwrap();
+        let keeper = place.open();
+        keeper.settings().set(Scope::App, &DARK);
+        let closing = thread::spawn(move || drop(keeper));
+        thread::sleep(Duration::from_millis(200));
+        place.write(r#"{"devices": {"A": {"dark": true}}}"#);
+        drop(other);
+        closing.join().unwrap();
+        let both = json!({"app": {"dark": true}, "devices": {"A": {"dark": true}}});
+        assert_eq!(place.read(), both);
+    }
+
+    #[test]
+    fn settings_are_saved_where_nothing_can_be_locked() {
+        let place = Place::new("lockless");
+        fs::create_dir_all(place.file().with_extension("lock")).unwrap();
+        let keeper = place.open();
+        keeper.settings().set(Scope::App, &DARK);
+        drop(keeper);
+        assert_eq!(place.read(), json!({"app": {"dark": true}}));
     }
 
     #[test]
@@ -513,7 +550,8 @@ mod tests {
             keeper.settings().set(Scope::App, &DARK);
             drop(keeper);
             assert_eq!(place.read(), json!({"app": {"dark": true}}));
-            assert_eq!(place.names(), ["settings.broken.json", "settings.json"]);
+            let names = ["settings.broken.json", "settings.json", "settings.lock"];
+            assert_eq!(place.names(), names);
             let aside = place.file().with_file_name("settings.broken.json");
             assert_eq!(fs::read_to_string(aside).unwrap(), broken);
         }

@@ -110,7 +110,7 @@ impl Setup {
         self.failure(unit, attached)
     }
 
-    /// For a device in use.
+    /// For a device that is set up, in use or not.
     pub fn tools(&self, ui: &mut Ui, device: &Handle) {
         let give_back = menu_button(ui, "Give the device back to Windows");
         if give_back

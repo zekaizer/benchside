@@ -202,6 +202,19 @@ fn tell_beside(file: &Path, text: &str) -> Result<(), String> {
     print_line(text)
 }
 
+/// A line for each, as [`tell_beside`] does. In one write, and after the picture is
+/// saved: who wants only the first line closes the output behind it and goes on.
+fn tell_places<'a>(
+    file: Option<&Path>,
+    places: impl Iterator<Item = &'a Region>,
+) -> Result<(), String> {
+    let lines: Vec<_> = places.map(numbers).collect();
+    match lines.is_empty() {
+        true => Ok(()),
+        false => tell_beside(file.unwrap_or(Path::new("")), &lines.join("\n")),
+    }
+}
+
 /// `key value` per line.
 fn lines(state: &serde_json::Value) -> String {
     let values = state.as_object().into_iter().flatten();
@@ -244,20 +257,15 @@ fn settings(picture: &Picture) -> String {
     )
 }
 
-/// The running owners of this version, and what is wrong with the others. Only
-/// as far as the one that has the `wanted` device, if that answers.
+/// The running owners of this version, and what is wrong with the others. Once one
+/// that has the `wanted` device has answered, the others have less time to.
 fn owners(wanted: Option<&str>) -> Result<(Vec<Client<Stream>>, Vec<ipc::Error>), String> {
-    let answers = ipc::local::owners().map_err(|e| format!("cannot look for Benchside: {e}"))?;
+    let has = |a: &About| wanted.is_some() && serial(a) == wanted;
+    let answers = ipc::local::owners(has).map_err(|e| format!("cannot look for Benchside: {e}"))?;
     let (mut clients, mut errors) = (Vec::new(), Vec::new());
     for answer in answers {
         match answer {
-            Ok(client) => {
-                let found = wanted.is_some() && serial(client.about()) == wanted;
-                clients.push(client);
-                if found {
-                    break;
-                }
-            }
+            Ok(client) => clients.push(client),
             Err(e) => errors.push(e),
         }
     }
@@ -357,27 +365,29 @@ fn name(owner: &About) -> String {
     }
 }
 
-/// Lines about what the list of the `running` owners does not have.
-fn missing(running: &[&About], others: &[ipc::Error]) -> Vec<String> {
-    if running.is_empty() && others.is_empty() {
-        return vec![NONE_RUNNING.into()];
+/// Lines about what the list of the `running` owners does not have. An error if only
+/// the `others` run: the empty list would say that none does.
+fn missing(running: &[&About], others: &[ipc::Error]) -> Result<Vec<String>, String> {
+    match (running, others) {
+        ([], []) => Ok(vec![NONE_RUNNING.into()]),
+        ([], [first, ..]) => Err(first.to_string()),
+        _ => Ok(others.iter().map(|e| format!("benchside: {e}")).collect()),
     }
-    others.iter().map(|e| format!("benchside: {e}")).collect()
 }
 
 fn devices(json: bool) -> Result<(), String> {
     let (clients, errors) = owners(None)?;
     let abouts: Vec<&About> = clients.iter().map(Client::about).collect();
-    for line in missing(&abouts, &errors) {
+    for line in missing(&abouts, &errors)? {
         eprintln!("{line}");
     }
     if json {
         return print_line(&json!(abouts).to_string());
     }
-    for a in abouts {
-        print_line(&format!("{}: {} (process {})", name(a), a.state, a.pid))?;
-    }
-    Ok(())
+    // In one write: who has found a line closes the output behind it.
+    let line = |a: &About| format!("{}: {} (process {})\n", name(a), a.state, a.pid);
+    let lines: String = abouts.into_iter().map(line).collect();
+    print(lines.as_bytes())
 }
 
 /// Each chord in turn: pressed together and let go of in reverse, or only one
@@ -509,7 +519,7 @@ fn why_not(waited: &Waited, unmet: Option<&str>) -> Option<String> {
             _ => "the time is over".to_owned(),
         },
         Ended::Over { moved } => format!(
-            "the picture does not come to rest: it still changes at {}. \
+            "the picture was not at rest for long enough: it last changed at {}. \
              --ignore leaves out what always moves, --region names what to look at",
             moved.iter().map(numbers).collect::<Vec<_>>().join(" ")
         ),
@@ -638,10 +648,6 @@ fn read_until(
     keep: Keep,
 ) -> Result<Done, String> {
     let file = look.save.as_deref();
-    for found in &seen.found {
-        tell_beside(file.unwrap_or(Path::new("")), &numbers(&found.region))?;
-        eprintln!("{}", read_as(found, wanted));
-    }
     let part = match keep {
         Keep::Part(region) => Some(region),
         _ => None,
@@ -657,25 +663,24 @@ fn read_until(
         eprintln!("{}", not_read(seen));
         return Ok(Done::TimedOut);
     }
+    tell_places(file, seen.found.iter().map(|found| &found.region))?;
+    for found in &seen.found {
+        eprintln!("{}", read_as(found, wanted));
+    }
     Ok(Done::Yes)
 }
 
 /// `file`: for the last picture. `told`: for the person or program that asked.
 fn ended(waited: &Waited, file: Option<&Path>, told: Option<String>) -> Result<Done, String> {
-    for part in &waited.changed {
-        tell_beside(file.unwrap_or(Path::new("")), &numbers(part))?;
-    }
     if let Some(told) = told {
         eprintln!("{told}");
     }
     match (file, &waited.last) {
         (Some(file), Some(last)) => save(file, &last.png)?,
-        (Some(file), None) => eprintln!(
-            "{} not written: nothing to compare, or no change",
-            file.display()
-        ),
+        (Some(file), None) => eprintln!("{} not written: nothing to compare", file.display()),
         (None, _) => {}
     }
+    tell_places(file, waited.changed.iter())?;
     Ok(match waited.ended {
         Ended::Met => Done::Yes,
         Ended::Unchanged | Ended::Over { .. } => Done::TimedOut,
@@ -919,14 +924,13 @@ mod tests {
     #[test]
     fn a_list_without_devices_says_why() {
         let hangs = [ipc::Error::Silent { process: 77 }];
-        let why = "benchside: the Benchside with process 77 does not answer";
-        assert_eq!(missing(&[], &hangs), [why]);
-        assert_eq!(missing(&[&about(None)], &hangs), [why]);
-        assert_eq!(missing(&[&about(None)], &[]), [""; 0]);
-        assert_eq!(
-            missing(&[], &[]),
-            ["no Benchside of this user is running: open it, or start `benchside serve`"]
-        );
+        let why = "the Benchside with process 77 does not answer";
+        let line = format!("benchside: {why}");
+        assert_eq!(missing(&[&about(None)], &hangs), Ok(vec![line]));
+        assert_eq!(missing(&[&about(None)], &[]), Ok(vec![]));
+        let none = "no Benchside of this user is running: open it, or start `benchside serve`";
+        assert_eq!(missing(&[], &[]), Ok(vec![none.into()]));
+        assert_eq!(missing(&[], &hangs), Err(why.into()));
     }
 
     #[test]
@@ -1031,7 +1035,8 @@ mod tests {
             ..over(&[], &[])
         };
         let moving = over(&[part, part], &[part]);
-        let moves = "the picture does not come to rest: it still changes at 1,2,3,4 1,2,3,4. \
+        let moves = "the picture was not at rest for long enough: it last changed at 1,2,3,4 \
+                     1,2,3,4. \
                      --ignore leaves out what always moves, --region names what to look at";
         for (waited, why) in [
             (unchanged, "nothing changed"),
@@ -1098,7 +1103,7 @@ mod tests {
         let late = why("differ a.png --still 1s", &over(&[], &[part]));
         assert_eq!(late, "the time is over");
         let moving = why("differ a.png --still 1s", &over(&[part], &[part]));
-        assert!(moving.contains("does not come to rest"), "{moving}");
+        assert!(moving.contains("not at rest for long enough"), "{moving}");
     }
 
     #[test]

@@ -22,6 +22,9 @@ use crate::gate::Gate;
 pub const GIVE_BACK: GiveBack = GiveBack::on(cfg!(target_os = "macos"));
 /// A press so soon after the window got the focus is the click that gave it.
 const ACTIVATING: Duration = Duration::from_millis(200);
+/// A press so soon after a menu closed, where it was, is still for the menu: as the
+/// second one of a double click on what closed it.
+const CLOSING: Duration = Duration::from_millis(300);
 /// Points of smooth scrolling per notch of a wheel.
 const POINTS_PER_NOTCH: f32 = 50.0;
 
@@ -65,16 +68,23 @@ pub struct Controls {
     active: bool,
     /// When it got the focus.
     activated: Option<Instant>,
+    /// The last menu or card that closed, and when.
+    closed: Option<(Instant, Front)>,
     pointer: Option<Pos2>,
     /// How far the pointer is across the room of the picture, 0 to 1.
     focus: Vec2,
     /// Usages and buttons that are down on the target because of this window.
     keys: Vec<u8>,
     buttons: Vec<Button>,
+    /// Keys that are down but were not pressed for the target. It gets them when they
+    /// are pressed anew, not when the system repeats them.
+    aside: Vec<Key>,
     wheel: Wheel,
     /// The part of a motion below one step.
     rest: Vec2,
     front: Front,
+    /// A text of the window is typed on the target.
+    busy: bool,
     /// The last press was on the picture, and the main window was not drawn since.
     pressed: bool,
     /// How many events of the last input egui did not get, as the window was not
@@ -96,17 +106,23 @@ struct Front {
 impl Front {
     fn of(ctx: &Context) -> Front {
         let open = Popup::is_any_open(ctx);
+        let typing = ctx.text_edit_focused();
         ctx.memory(|m| Front {
             open: open || m.top_modal_layer().is_some(),
             areas: m.areas().clone(),
-            typing: m.focused().is_some(),
+            typing,
         })
     }
 
     fn covers(&self, at: Pos2) -> bool {
+        self.open || self.has(at)
+    }
+
+    /// Something of the window is there.
+    fn has(&self, at: Pos2) -> bool {
         // No layer of the window is moved by a transformation.
         let layer = self.areas.layer_id_at(at, &Default::default());
-        self.open || layer.is_some_and(|l| l.order != Order::Background)
+        layer.is_some_and(|l| l.order != Order::Background)
     }
 }
 
@@ -151,13 +167,16 @@ impl Controls {
             target: None,
             active: false,
             activated: None,
+            closed: None,
             pointer: None,
             focus: Vec2::splat(0.5),
             keys: Vec::new(),
             buttons: Vec::new(),
+            aside: Vec::new(),
             wheel: Wheel::default(),
             rest: Vec2::ZERO,
             front: Front::default(),
+            busy: false,
             pressed: false,
             left: 0,
         }
@@ -195,7 +214,10 @@ impl Controls {
                 }
             });
         }
-        self.front = Front::of(ctx);
+        let before = std::mem::replace(&mut self.front, Front::of(ctx));
+        if before.open && !self.front.open {
+            self.closed = Some((Instant::now(), before));
+        }
         self.left = 0;
     }
 
@@ -235,11 +257,16 @@ impl Controls {
             target.is_some_and(|t| t.is_at(at, self.focus)) && !covered(at)
         };
         self.active
-            && self.gate.is_open()
+            && self.is_open()
             && match self.mode {
                 Mode::Absolute => self.pointer.is_some_and(over),
                 Mode::Relative { locked } => locked,
             }
+    }
+
+    /// Whether anything of the window is for the target now.
+    fn is_open(&self) -> bool {
+        !self.busy && self.gate.is_open()
     }
 
     /// Release what this window pressed, and the pointer.
@@ -271,17 +298,32 @@ impl Controls {
     }
 
     /// Take the target's events out of `raw`. Those of another window than the
-    /// main one are not the target's.
-    pub fn take(&mut self, ctx: &Context, raw: &mut RawInput) {
+    /// main one are not the target's. `busy`: a text is typed, and nothing may come
+    /// between its characters.
+    pub fn take(&mut self, ctx: &Context, raw: &mut RawInput, busy: bool) {
         // eframe gives them to whichever window is drawn next.
         let left = std::mem::take(&mut self.left);
         if raw.viewport_id != ViewportId::ROOT {
             return;
         }
-        if !self.gate.is_open() {
-            // Nothing is the target's, and what was is already let go of.
+        self.busy = busy;
+        if !self.is_open() {
+            // Nothing is the target's, and what was is let go of.
             self.let_go(ctx);
             self.active = raw.focused;
+            for event in &raw.events[left..] {
+                self.set_aside(event, true);
+                match event {
+                    Event::PointerMoved(at) => self.pointer = Some(*at),
+                    Event::PointerGone => self.pointer = None,
+                    _ => {}
+                }
+            }
+            if self.target.is_some() && !self.front.typing && !self.front.open {
+                // They were meant for the target, not for the buttons of the window.
+                raw.events
+                    .retain(|e| !matches!(e, Event::Key { pressed: true, .. } | Event::Text(_)));
+            }
             self.left = raw.events.len();
             return;
         }
@@ -291,6 +333,7 @@ impl Controls {
         for event in raw.events.split_off(left) {
             let typing = front.typing && !self.pressed;
             let outcome = self.event(&event, typing || front.open, covered);
+            self.set_aside(&event, outcome.keep);
             self.send(outcome.actions);
             if outcome.keep {
                 raw.events.extend(clipboard(ctx, &event));
@@ -301,6 +344,27 @@ impl Controls {
         self.front = front;
         if self.mode != before {
             lock(ctx, self.mode == Mode::Relative { locked: true });
+        }
+    }
+
+    /// Follow which keys are [`Controls::aside`]. `kept`: the target did not get `event`.
+    fn set_aside(&mut self, event: &Event, kept: bool) {
+        match event {
+            Event::WindowFocused(false) => self.aside.clear(),
+            Event::Key {
+                key,
+                physical_key,
+                pressed,
+                ..
+            } => {
+                let key = physical_key.unwrap_or(*key);
+                if !pressed {
+                    self.aside.retain(|k| *k != key);
+                } else if kept && !self.aside.contains(&key) {
+                    self.aside.push(key);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -377,12 +441,14 @@ impl Controls {
             } => {
                 self.pointer = Some(*pos);
                 let activates = self.activated.is_some_and(|at| at.elapsed() < ACTIVATING);
+                let closed = self.closed.as_ref();
+                let late = closed.is_some_and(|(at, f)| at.elapsed() < CLOSING && f.has(*pos));
                 let over = over(*pos);
                 if *pressed {
                     self.pressed = over;
                 }
                 let place = place(picture, *pos);
-                self.button(button(*b), *pressed, over && !activates, place)
+                self.button(button(*b), *pressed, over && !activates && !late, place)
             }
             Event::MouseMoved(by) if locked => {
                 self.rest += *by;
@@ -413,11 +479,11 @@ impl Controls {
                 self.keys.remove(i);
                 Outcome::target([Action::Key { usage, down }])
             }
-            (Some(usage), None) if down && types => {
+            (Some(usage), None) if down && types && !self.aside.contains(&key) => {
                 self.keys.push(usage);
                 Outcome::target([Action::Key { usage, down }])
             }
-            // A repeat, or a key the target cannot get.
+            // A repeat, also of one that is aside, or a key the target cannot get.
             _ if down && types => Outcome::target([]),
             _ => Outcome::egui(),
         }
@@ -499,6 +565,15 @@ fn lock(ctx: &Context, on: bool) {
     };
     ctx.send_viewport_cmd(ViewportCommand::CursorGrab(grab));
     ctx.send_viewport_cmd(ViewportCommand::CursorVisible(!on));
+}
+
+/// Without this egui closes the window on Ctrl+Q and zooms it on Ctrl+Minus. Who
+/// presses them means the target, also while a menu is open.
+pub fn disable_shortcuts(ctx: &Context) {
+    ctx.options_mut(|o| {
+        o.quit_shortcuts.clear();
+        o.zoom_with_keyboard = false;
+    });
 }
 
 /// The clipboard event a text field expects for a shortcut. The window gets
@@ -811,7 +886,7 @@ mod tests {
                 events: vec![event],
                 ..Default::default()
             };
-            w.0.take(&ctx, &mut raw);
+            w.0.take(&ctx, &mut raw, false);
             let mut output = ctx.run_ui(raw, |ui| w.0.look(ui.ctx()));
             output.textures_delta.clear();
             ctx.input(|i| i.pointer.any_down())
@@ -913,7 +988,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            self.w.0.take(&self.ctx, &mut raw);
+            self.w.0.take(&self.ctx, &mut raw, false);
             let left = raw.events.len();
             let mut output = self.ctx.run_ui(raw, |ui| {
                 if viewport_id != ViewportId::ROOT {
@@ -926,7 +1001,7 @@ mod tests {
                     .show(|ui| ui.label("menu"));
                 self.open = Popup::is_any_open(ui.ctx());
                 if self.typing {
-                    ui.memory_mut(|m| m.request_focus(Id::unique("field")));
+                    ui.text_edit_singleline(&mut String::new()).request_focus();
                 }
                 self.w.0.look(ui.ctx());
             });
@@ -954,6 +1029,155 @@ mod tests {
         menu.frame(root, vec![click(INSIDE, true)]);
         assert_eq!(menu.w.0.buttons, [Button::Left]);
         assert_eq!(menu.frame(root, vec![key(Key::A, true)]), 0);
+    }
+
+    #[test]
+    fn the_key_that_closed_a_menu_is_not_the_targets_while_it_is_held() {
+        let mut menu = WithMenu::new();
+        let root = ViewportId::ROOT;
+        menu.frame(root, vec![key(Key::Escape, true)]);
+        assert!(!menu.open);
+        // The system repeats it.
+        assert_eq!(menu.frame(root, vec![key(Key::Escape, true)]), 0);
+        assert!(menu.w.0.keys.is_empty());
+        menu.frame(root, vec![key(Key::Escape, false)]);
+        menu.frame(root, vec![key(Key::Escape, true)]);
+        assert_eq!(menu.w.0.keys, [0x29], "pressed anew");
+    }
+
+    #[test]
+    fn a_key_that_was_let_go_of_out_of_sight_is_the_targets_the_next_time() {
+        let root = ViewportId::ROOT;
+        let let_go: [fn(&mut WithMenu); 3] = [
+            |menu| {
+                menu.w.0.gate.close(None).unwrap();
+                menu.frame(ViewportId::ROOT, vec![key(Key::Escape, false)]);
+                menu.w.0.gate.open();
+            },
+            |menu| {
+                let target = menu.w.0.target.take();
+                menu.frame(ViewportId::ROOT, vec![key(Key::Escape, false)]);
+                menu.w.0.target = target;
+            },
+            |menu| {
+                let away = [false, true].map(Event::WindowFocused);
+                menu.frame(ViewportId::ROOT, away.to_vec());
+            },
+        ];
+        for (n, let_go) in let_go.iter().enumerate() {
+            let mut menu = WithMenu::new();
+            menu.frame(root, vec![key(Key::Escape, true)]);
+            let_go(&mut menu);
+            menu.frame(root, vec![key(Key::Escape, true)]);
+            assert_eq!(menu.w.0.keys, [0x29], "{n}");
+        }
+    }
+
+    #[test]
+    fn a_key_that_types_something_else_when_it_is_let_go_of_is_the_targets_later() {
+        let mut menu = WithMenu::new();
+        let root = ViewportId::ROOT;
+        // Shift is let go of first.
+        let one = |key, pressed| Event::Key {
+            key,
+            physical_key: Some(Key::Num1),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        menu.frame(root, vec![one(Key::Exclamationmark, true)]);
+        menu.frame(root, vec![one(Key::Num1, false)]);
+        for pressed in [true, false] {
+            menu.frame(root, vec![click(INSIDE, pressed)]);
+        }
+        assert!(!menu.open);
+        menu.frame(root, vec![one(Key::Exclamationmark, true)]);
+        assert_eq!(menu.w.0.keys, [0x1E]);
+    }
+
+    #[test]
+    fn a_shortcut_that_the_target_did_not_get_leaves_the_window_as_it_is() {
+        let ctx = Context::default();
+        disable_shortcuts(&ctx);
+        for shortcut in [Key::Q, Key::Minus, Key::Plus] {
+            let raw = RawInput {
+                events: vec![Event::Key {
+                    key: shortcut,
+                    physical_key: Some(shortcut),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |_| {});
+            output.textures_delta.clear();
+            let sent = &output.viewport_output[&ViewportId::ROOT].commands;
+            assert!(!sent.contains(&ViewportCommand::Close), "{shortcut:?}");
+            // The zoom changes with the next frame.
+            let mut output = ctx.run_ui(RawInput::default(), |_| {});
+            output.textures_delta.clear();
+            assert_eq!(ctx.zoom_factor(), 1.0, "{shortcut:?}");
+        }
+    }
+
+    /// A menu over the picture closes in a click on a button of it, and `ago` later
+    /// that place is pressed again. Returns what became of the press.
+    fn press_after_closing(mode: Mode, ago: Duration) -> (Vec<Button>, Mode) {
+        let ctx = Context::default();
+        let mut w = Window::new(mode);
+        let id = Id::unique("menu");
+        Popup::open_id(&ctx, id);
+        let mut at = Pos2::ZERO;
+        let mut frame = |w: &mut Window, events: Vec<Event>| {
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+                events,
+                ..Default::default()
+            };
+            w.0.take(&ctx, &mut raw, false);
+            let mut output = ctx.run_ui(raw, |ui| {
+                Popup::new(id, ui.ctx().clone(), pos2(150.0, 80.0), ui.layer_id())
+                    .open_memory(None)
+                    .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        let button = ui.button("Win");
+                        at = button.rect.center();
+                        if button.clicked() {
+                            ui.close();
+                        }
+                    });
+                w.0.look(ui.ctx());
+            });
+            output.textures_delta.clear();
+            at
+        };
+        frame(&mut w, vec![]);
+        let at = frame(&mut w, vec![]);
+        assert!(PICTURE.contains(at));
+        for pressed in [true, false] {
+            frame(&mut w, vec![click(at, pressed)]);
+        }
+        // For egui the menu is there until it was not drawn twice.
+        for _ in 0..2 {
+            frame(&mut w, vec![]);
+        }
+        let (closed, _) = w.0.closed.as_mut().expect("the menu closed");
+        *closed = Instant::now().checked_sub(ago).unwrap();
+        frame(&mut w, vec![click(at, true)]);
+        (w.0.buttons.clone(), w.0.mode())
+    }
+
+    #[test]
+    fn the_second_click_on_a_button_that_closed_the_menu_is_not_the_targets() {
+        let free = Mode::Relative { locked: false };
+        for mode in [Mode::Absolute, free] {
+            assert_eq!(press_after_closing(mode, Duration::ZERO), (vec![], mode));
+        }
+        let pressed = (vec![Button::Left], Mode::Absolute);
+        assert_eq!(press_after_closing(Mode::Absolute, CLOSING), pressed);
+        let locked = (vec![], Mode::Relative { locked: true });
+        assert_eq!(press_after_closing(free, CLOSING), locked);
     }
 
     #[test]
@@ -1022,7 +1246,7 @@ mod tests {
                 events: events.into_iter().collect(),
                 ..Default::default()
             };
-            self.w.0.take(&self.ctx, &mut raw);
+            self.w.0.take(&self.ctx, &mut raw, false);
             let mut output = self.ctx.run_ui(raw, |ui| {
                 let field = TextEdit::singleline(&mut self.text).desired_width(100.0);
                 if self.menu {
@@ -1167,7 +1391,7 @@ mod tests {
                 events,
                 ..Default::default()
             });
-            self.w.0.take(&self.ctx, &mut raw);
+            self.w.0.take(&self.ctx, &mut raw, false);
             raw
         }
 
@@ -1257,6 +1481,125 @@ mod tests {
         assert_eq!(window.w.0.buttons, [Button::Left]);
     }
 
+    /// The main window with a button.
+    struct WithButton {
+        ctx: Context,
+        w: Window,
+        clicked: bool,
+        /// A text is typed.
+        busy: bool,
+    }
+
+    impl WithButton {
+        fn new() -> WithButton {
+            let mut window = WithButton {
+                ctx: Context::default(),
+                w: Window::new(Mode::Absolute),
+                clicked: false,
+                busy: false,
+            };
+            window.frame(vec![]);
+            window
+        }
+
+        /// As eframe draws a window.
+        fn frame(&mut self, events: Vec<Event>) {
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+                events,
+                ..Default::default()
+            };
+            self.w.0.take(&self.ctx, &mut raw, self.busy);
+            let mut output = self.ctx.run_ui(raw, |ui| {
+                self.clicked |= ui.button("Panel").clicked();
+                self.w.0.look(ui.ctx());
+            });
+            output.textures_delta.clear();
+        }
+
+        fn stroke(&mut self, stroke: Key) {
+            for pressed in [true, false] {
+                self.frame(vec![key(stroke, pressed)]);
+            }
+        }
+    }
+
+    #[test]
+    fn keys_do_not_use_the_window_while_a_script_has_the_target() {
+        let mut window = WithButton::new();
+        window.w.0.gate.close(None).unwrap();
+        window.stroke(Key::Tab);
+        window.stroke(Key::Enter);
+        assert!(!window.clicked);
+    }
+
+    #[test]
+    fn nothing_comes_between_the_characters_of_a_text() {
+        let mut window = WithButton::new();
+        let held = key(Key::ShiftLeft, true);
+        window.frame(vec![Event::PointerMoved(INSIDE), held]);
+        assert_eq!(window.w.0.keys, [0xE1]);
+        assert!(window.w.0.points());
+        window.busy = true;
+        window.frame(vec![key(Key::A, true), click(INSIDE, true), wheel(1.0)]);
+        assert_eq!(
+            (&window.w.0.keys[..], &window.w.0.buttons[..]),
+            (&[][..], &[][..])
+        );
+        assert!(!window.w.0.points());
+        window.stroke(Key::Tab);
+        window.stroke(Key::Enter);
+        assert!(!window.clicked);
+        window.frame(vec![key(Key::A, false), click(INSIDE, false)]);
+        window.busy = false;
+        window.frame(vec![key(Key::A, true), click(INSIDE, true)]);
+        assert_eq!(window.w.0.keys, [0x04]);
+        assert_eq!(window.w.0.buttons, [Button::Left]);
+    }
+
+    #[test]
+    fn the_target_has_the_pointer_after_a_text_wherever_it_went_meanwhile() {
+        let mut window = WithButton::new();
+        for (at, over) in [(INSIDE, true), (OUTSIDE, false), (INSIDE, true)] {
+            window.busy = true;
+            window.frame(vec![Event::PointerMoved(at)]);
+            window.busy = false;
+            window.frame(vec![]);
+            assert_eq!(window.w.0.points(), over);
+        }
+        window.busy = true;
+        window.frame(vec![Event::PointerGone]);
+        window.busy = false;
+        window.frame(vec![]);
+        assert!(!window.w.0.points());
+    }
+
+    #[test]
+    fn keys_choose_a_device_while_none_is_in_use() {
+        let mut window = WithButton::new();
+        window.w.0.target = None;
+        for closed in [false, true] {
+            if closed {
+                window.w.0.gate.close(None).unwrap();
+            }
+            window.stroke(Key::Tab);
+            window.stroke(Key::Enter);
+            assert!(std::mem::take(&mut window.clicked), "closed: {closed}");
+        }
+    }
+
+    #[test]
+    fn a_button_with_the_focus_does_not_keep_the_keys_from_the_target() {
+        let mut window = WithButton::new();
+        // The device is away for a moment.
+        let target = window.w.0.target.take();
+        window.stroke(Key::Tab);
+        window.w.0.target = target;
+        window.frame(vec![]);
+        window.frame(vec![key(Key::A, true)]);
+        assert_eq!(window.w.0.keys, [0x04]);
+    }
+
     /// The picture is four times as large as its room, which is `PICTURE`.
     fn large(mode: Mode) -> Window {
         let mut w = Window::new(mode);
@@ -1283,7 +1626,7 @@ mod tests {
                 events: vec![key.clone()],
                 ..Default::default()
             };
-            w.0.take(&ctx, &mut raw);
+            w.0.take(&ctx, &mut raw, false);
             raw.events.len()
         };
         assert_eq!(take(ViewportId::ROOT), 0);

@@ -512,7 +512,8 @@ impl App {
                 }
             }
             #[cfg(windows)]
-            if live.is_some() {
+            // Setting it up again can help one that cannot be opened.
+            if matches!(state, State::Live(_) | State::Failed { unit: Some(_), .. }) {
                 ui.separator();
                 self.setup.tools(ui, &self.device);
             }
