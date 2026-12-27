@@ -67,11 +67,10 @@ The picture shows what an input did about 0.1 s after the command has ended, and
 `screenshot` waits for that. Slower programs need more: `--wait 300ms` behind `key`,
 `type` or `mouse` ends the command once the picture has changed and then stayed the same
 for 300 ms. That is longer than the delay and shorter than the blinking of a cursor,
-except on a Linux text console, where it changes every 200 ms: use `--wait 150ms` and
-`wait change 150ms` there. The command ends with 1 if the input was sent and nothing
-changed within 3 s, or the picture did not come to rest within `--timeout`; the standard
-error then tells which, and where the picture last changed. The options of `wait` below
-go with it too.
+except on a Linux text console, where it changes every 200 ms: use `--wait 150ms`
+there. The command ends with 1 if the input was sent and nothing changed within 3 s, or
+the picture did not come to rest within `--timeout`; the standard error then tells which,
+and where the picture last changed. The options of `wait` below go with it too.
 
 It prints where the picture changed, up to eight parts with the largest first, as
 `--region` takes them. `--save now.png --crop` saves only the first of them:
@@ -117,7 +116,8 @@ picture, which also misses nothing between the two commands:
 ```
 
 Both print where, too. If the window can be there before the first of them ends, wait
-for something in it, with `wait text` or `wait match`.
+for something in it, with `wait text` or `wait match`. Do so too where a cursor blinks,
+as on a Linux text console: that alone ends a `wait change`.
 
 Without a signal from the target, as while it restarts or sleeps, `screenshot` is an
 error, and a `wait` goes on until there is one. If there is none when its time is over, it
