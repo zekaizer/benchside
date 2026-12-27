@@ -2,7 +2,7 @@
 //! because the owner may be root and its clients are not, so that their
 //! temporary directories differ.
 
-use std::fs::{self, DirBuilder, Metadata};
+use std::fs::{self, DirBuilder, File, Metadata};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, lchown};
 use std::os::unix::io::AsRawFd;
@@ -66,6 +66,10 @@ impl Place {
             Err(e) => return Err(e),
         }
         self.check()?;
+        // Or another one that starts would remove the same socket, or ours before
+        // it listens. Not every file system has locks: there it goes without.
+        let directory = File::open(&self.directory)?;
+        let _ = directory.lock();
         for path in self.sockets()? {
             // Left behind by an owner that was killed.
             if let Err(e) = UnixStream::connect(&path)
@@ -168,7 +172,8 @@ impl Drop for Place {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -216,6 +221,30 @@ mod tests {
         assert!(owners.len() == 1 && owners[0].connect().is_ok());
         drop(listener);
         assert_eq!(place.sockets().unwrap(), [] as [PathBuf; 0]);
+    }
+
+    #[test]
+    fn owners_that_start_at_once_clear_away_the_same_sockets() {
+        let place = Place::for_test("at-once");
+        drop(place.listen().unwrap());
+        for _ in 0..20 {
+            for process in 1..=30 {
+                let stale = place.directory.join(format!("{process}.sock"));
+                drop(UnixListener::bind(stale).unwrap());
+            }
+            let start = Barrier::new(2);
+            let listen = || {
+                start.wait();
+                place.listen().map(drop).map_err(|e| e.kind())
+            };
+            let ended = thread::scope(|s| {
+                let both = [s.spawn(listen), s.spawn(listen)];
+                both.map(|t| t.join().unwrap())
+            });
+            // In one process both have the same name.
+            let fine = [Ok(()), Err(io::ErrorKind::AddrInUse)];
+            assert!(ended.iter().all(|e| fine.contains(e)), "{ended:?}");
+        }
     }
 
     #[test]
