@@ -120,8 +120,10 @@ Both print where, too. If the window can be there before the first of them ends,
 for something in it, with `wait text` or `wait match`.
 
 Without a signal from the target, as while it restarts or sleeps, `screenshot` is an
-error, and a `wait` goes on until there is one. `key space --wait 300ms` behind a target
-that sleeps ends once it shows something.
+error, and a `wait` goes on until there is one. If there is none when its time is over, it
+ends with 2, not with 1, and saves nothing. The signal counts as gone once the picture has
+been black for about 5 s: until then a `screenshot` is black, and `wait stable 2s` ends
+with 0. `key space --wait 300ms` behind a target that sleeps ends once it shows something.
 
 `--region` limits a `wait`, and a `screenshot`, to a part of the picture. A clock or a
 blinking cursor is a change too: `wait differ` would end at once and
