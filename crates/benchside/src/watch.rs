@@ -402,6 +402,7 @@ pub fn until(
                     })
                 });
         }
+        let mut next = LOOK_EVERY;
         // What is there, and how long it has to stay.
         let (there, time) = match (goal, now) {
             (Goal::Settled { still, .. }, _) => (changed, *still),
@@ -413,7 +414,11 @@ pub fn until(
         match now {
             Some(_) if there && time.is_zero() => return Ok(Ended::Met),
             Some(now) if !time.is_zero() => {
-                if rest.look(watch, now) >= time && there {
+                let rested = rest.look(watch, now);
+                if rested < time {
+                    // Not later: a cursor can blink soon after that.
+                    next = LOOK_EVERY.min(time - rested);
+                } else if there {
                     return Ok(Ended::Met);
                 }
             }
@@ -441,7 +446,7 @@ pub fn until(
                 },
             });
         }
-        thread::sleep(left.min(LOOK_EVERY));
+        thread::sleep(left.min(next));
     }
 }
 
@@ -810,6 +815,18 @@ mod tests {
         assert_eq!(
             until(&goal, &all(0.0), 2 * SHORT, moving),
             Ok(over(&[whole()]))
+        );
+    }
+
+    #[test]
+    fn a_rest_that_is_only_a_bit_longer_than_asked_for_is_long_enough() {
+        // As between two changes of the cursor on a Linux text console.
+        let (still, every) = (Duration::from_millis(155), 199);
+        let begun = Instant::now();
+        let blinking = || grey((begun.elapsed().as_millis() / every % 2 * 200) as u8);
+        assert_eq!(
+            until(&Goal::Stable(still), &all(0.0), LONG, blinking),
+            Ok(Ended::Met)
         );
     }
 
