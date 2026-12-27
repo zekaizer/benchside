@@ -409,9 +409,9 @@ pub struct Then {
     ///
     /// Without it the command ends when the keyboard chip has the input, about 0.1 s
     /// before the picture shows what came of it. 300ms is longer than that and
-    /// shorter than the blinking of a cursor. --region, --ignore, --tolerance,
-    /// --timeout, --save, --save-region and --shrink go with it, as `benchside wait
-    /// --help` explains.
+    /// shorter than the blinking of a cursor; on a Linux text console use 150ms.
+    /// --region, --ignore, --tolerance, --timeout, --save, --save-region and --shrink
+    /// go with it, as `benchside wait --help` explains.
     ///
     /// The command ends with 1 after 3 s in which nothing changed, and tells so. A
     /// slow program may show its window only after the first change: wait for that

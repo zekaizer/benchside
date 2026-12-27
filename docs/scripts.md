@@ -64,12 +64,14 @@ target may be lost.
 ## See what an input did
 
 The picture shows what an input did about 0.1 s after the command has ended, and a
-`screenshot` waits for that. Slower programs need more: `--wait 300ms` behind `key`, `type`
-or `mouse` ends the command once the picture has changed and then stayed the same for
-300 ms. That is longer than the delay and shorter than the blinking of a cursor. It
-ends with 1 if the input was sent and nothing changed within 3 s, or the picture
-did not come to rest within `--timeout`; the standard error then tells which, and where
-the picture last changed. The options of `wait` below go with it too.
+`screenshot` waits for that. Slower programs need more: `--wait 300ms` behind `key`,
+`type` or `mouse` ends the command once the picture has changed and then stayed the same
+for 300 ms. That is longer than the delay and shorter than the blinking of a cursor,
+except on a Linux text console, where it changes every 200 ms: use `--wait 150ms` and
+`wait change 150ms` there. The command ends with 1 if the input was sent and nothing
+changed within 3 s, or the picture did not come to rest within `--timeout`; the standard
+error then tells which, and where the picture last changed. The options of `wait` below
+go with it too.
 
 It prints where the picture changed, up to eight parts with the largest first, as
 `--region` takes them. `--save now.png --crop` saves only the first of them:
@@ -105,7 +107,7 @@ same for 300 ms. If the change could come before it begins, take a `screenshot` 
 and use `wait differ before.png --still 300ms`. Both print where, too.
 
 Without a signal from the target, as while it restarts or sleeps, `screenshot` is an
-error, and a `wait` goes on until there is one. `key space --wait 1s` behind a target
+error, and a `wait` goes on until there is one. `key space --wait 300ms` behind a target
 that sleeps ends once it shows something.
 
 `--region` limits a `wait`, and a `screenshot`, to a part of the picture. A clock or a
