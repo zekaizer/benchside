@@ -221,7 +221,8 @@ fn within((width, height): (u32, u32), region: Option<Region>) -> Result<Area, S
 /// Read the target's picture, and again when it changes, until `wanted` is in it or the
 /// time of `first` is over. `see` carries out a wait at the owner; `first` is one that
 /// ends once there is a picture, and gives all of it. `new`: what is in the first picture
-/// does not count. No tolerance counts either. `tell` gets what is for the diagnostic values.
+/// does not count. No tolerance counts either, nor `shrink`: the places are those in the
+/// target's picture. `tell` gets what is for the diagnostic values.
 pub fn until(
     eyes: &impl Eyes,
     wanted: &Wanted,
@@ -237,6 +238,7 @@ pub fn until(
     for watched in &mut first.regions {
         watched.tolerance = 0.0;
     }
+    first.shrink = 1;
     let regions: Vec<Region> = first.regions.iter().map(|r| r.region).collect();
     let mut pages = Pages::new(&regions, &first.ignored);
     let (mut pieces, mut old) = (Vec::new(), None::<Old>);
@@ -571,6 +573,18 @@ mod tests {
             assert_eq!((wait.tolerance, wait.regions[0].tolerance), (0.0, 0.0));
         }
         assert_eq!(asked.borrow().len(), 2);
+    }
+
+    #[test]
+    fn a_text_is_read_in_the_picture_as_large_as_it_is() {
+        let png = screen(&[(20, 40, LOGIN)]);
+        let see = |wait: Wait| Ok(gives(&cut(&png, None, wait.shrink)?, Ended::Met));
+        let mut wait = first(&[], 0);
+        wait.shrink = 2;
+        let seen = until(&Reads, &wanted("login:"), false, wait, see, |_| ()).unwrap();
+        let places: Vec<_> = seen.found.iter().map(|f| f.region.y / 10).collect();
+        assert_eq!(places, [3], "{:?}", seen.found);
+        assert_eq!(seen.png, Some(png));
     }
 
     #[test]
