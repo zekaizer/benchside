@@ -677,10 +677,7 @@ fn ended(waited: &Waited, file: Option<&Path>, told: Option<String>) -> Result<D
     }
     match (file, &waited.last) {
         (Some(file), Some(last)) => save(file, &last.png)?,
-        (Some(file), None) => eprintln!(
-            "{} not written: nothing to compare, or no change",
-            file.display()
-        ),
+        (Some(file), None) => eprintln!("{} not written: nothing to compare", file.display()),
         (None, _) => {}
     }
     tell_places(file, waited.changed.iter())?;

@@ -262,7 +262,7 @@ pub enum Keep {
     Nothing,
     Picture,
     Part(Region),
-    /// The first of [`Waited::changed`].
+    /// The first of [`Waited::changed`], or all of the picture if there is none.
     Changed,
 }
 

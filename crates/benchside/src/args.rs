@@ -455,7 +455,7 @@ pub struct Parts {
 
 #[derive(Debug, Args)]
 pub struct Crop {
-    /// With --save: only the part that is printed first, not all of the picture
+    /// With --save: only the part that is printed first, or all of the picture if none is
     #[arg(long)]
     pub crop: bool,
 }

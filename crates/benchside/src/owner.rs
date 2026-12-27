@@ -158,15 +158,7 @@ impl Owner {
                     Goal::Matches(_) | Goal::Stable(_) => vec![],
                 };
             }
-            let area = match keep {
-                Keep::Nothing => None,
-                Keep::Picture => Some(picture),
-                Keep::Part(r) => Some(part(picture, Some(r)).ok_or_else(|| outside(picture))?),
-                Keep::Changed => changed
-                    .first()
-                    .and_then(|a| part(picture, Some(region_of(*a)))),
-            };
-            kept = area
+            kept = area_to_keep(keep, picture, &changed)?
                 .map(|area| shot(&frame, picture, area, shrink))
                 .transpose()?;
         }
@@ -518,6 +510,18 @@ fn shot(frame: &Frame, picture: Area, area: Area, shrink: u32) -> Result<Screens
     })
 }
 
+/// What `keep` asks for of `picture`, in the frame.
+fn area_to_keep(keep: Keep, picture: Area, changed: &[Area]) -> Result<Option<Area>, String> {
+    let region = match keep {
+        Keep::Nothing => return Ok(None),
+        Keep::Picture => None,
+        Keep::Part(region) => Some(region),
+        Keep::Changed => changed.first().copied().map(region_of),
+    };
+    let area = part(picture, region).ok_or_else(|| outside(picture))?;
+    Ok(Some(area))
+}
+
 /// `region` of `picture`, in the frame; nothing if it does not fit.
 pub fn part(picture: Area, region: Option<Region>) -> Option<Area> {
     let Some(r) = region else {
@@ -724,6 +728,19 @@ mod tests {
         ] {
             assert_eq!(part(PICTURE, Some(bad)), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_whole_picture_is_kept_if_nothing_changed() {
+        let kept = |changed: &[Area]| area_to_keep(Keep::Changed, PICTURE, changed).unwrap();
+        let changed = Area {
+            x: 10,
+            y: 20,
+            width: 30,
+            height: 40,
+        };
+        assert_eq!(kept(&[changed]), Some(Area { x: 138, ..changed }));
+        assert_eq!(kept(&[]), Some(PICTURE));
     }
 
     #[test]
