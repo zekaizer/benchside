@@ -602,11 +602,7 @@ mod tests {
                 data[at as usize * 2] = if white.contains(&(x, y)) { 235 } else { 16 };
             }
         }
-        Frame {
-            data,
-            width,
-            height,
-        }
+        Frame { data, width }
     }
 
     fn png(frame: &Frame, area: Area) -> Vec<u8> {
@@ -944,7 +940,6 @@ mod tests {
             Frame {
                 data,
                 width: whole.width,
-                height: whole.height,
             }
         };
         let changed = |wait: &Wait, white: &[Area]| {

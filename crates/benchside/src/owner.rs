@@ -132,14 +132,8 @@ impl Owner {
         let mut last = None;
         let look = || {
             let (frame, picture) = self.look()?;
-            let whole = Area {
-                x: 0,
-                y: 0,
-                width: frame.width,
-                height: frame.height,
-            };
             // It may fit again once the target changes its mode.
-            if !watch.fits(whole) {
+            if !watch.fits(picture) {
                 return Err(outside(picture));
             }
             let seen = watch.see(&frame, picture)?;
@@ -240,7 +234,6 @@ struct Prepared {
 pub struct Frame {
     pub data: Vec<u8>,
     pub width: u32,
-    pub height: u32,
 }
 
 /// A copy of the newest frame, unless the video has stopped. Waits for the
@@ -259,12 +252,8 @@ pub fn newest(picture: &device::picture::Picture, from: Option<Instant>) -> Resu
         .ok_or("no video arrives from the device")?
         .data
         .clone();
-    let (width, height) = picture.size();
-    Ok(Frame {
-        data,
-        width,
-        height,
-    })
+    let (width, _) = picture.size();
+    Ok(Frame { data, width })
 }
 
 impl ipc::Owner for Owner {
