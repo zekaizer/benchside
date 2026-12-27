@@ -384,10 +384,10 @@ fn devices(json: bool) -> Result<(), String> {
     if json {
         return print_line(&json!(abouts).to_string());
     }
-    for a in abouts {
-        print_line(&format!("{}: {} (process {})", name(a), a.state, a.pid))?;
-    }
-    Ok(())
+    // In one write: who has found a line closes the output behind it.
+    let line = |a: &About| format!("{}: {} (process {})\n", name(a), a.state, a.pid);
+    let lines: String = abouts.into_iter().map(line).collect();
+    print(lines.as_bytes())
 }
 
 /// Each chord in turn: pressed together and let go of in reverse, or only one
