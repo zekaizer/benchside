@@ -342,8 +342,9 @@ pub enum WaitFor {
     /// this time
     ///
     /// Prints where, as --wait does. It is for what comes by itself, such as the
-    /// window of a program that starts slowly, behind the input that starts it. What
-    /// always moves, such as a clock, has to be left out with --ignore.
+    /// window of a program that starts slowly. Behind an input without --wait it ends
+    /// with what the input itself does. What always moves, such as a clock, has to be
+    /// left out with --ignore.
     Change {
         #[arg(default_value = "300ms", value_parser = duration)]
         time: Duration,
@@ -415,7 +416,7 @@ pub struct Then {
     ///
     /// The command ends with 1 after 3 s in which nothing changed, and tells so. A
     /// slow program may show its window only after the first change: wait for that
-    /// with `wait change` behind the input.
+    /// with a `wait change` behind this command.
     #[arg(long, value_name = "TIME", value_parser = duration)]
     pub wait: Option<Duration>,
     #[command(flatten)]

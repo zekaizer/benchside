@@ -81,6 +81,10 @@ It prints where the picture changed, up to eight parts with the largest first, a
 9,732,529,294
 ```
 
+The target's pointer is in the picture too: a click at another place ends with 0 also if
+only the pointer moved. After a `mouse move` to that place, `mouse click --wait 300ms`
+tells what the click did.
+
 ## Keys and text
 
 `benchside key --help` lists the names of the keys. Keys are typed as they are, so a
@@ -102,9 +106,18 @@ is true. Without Num Lock `kp0` to `kp9` move the cursor on Windows, for example
 ## Wait for the screen
 
 What comes later than `--wait` can tell, such as the window of a program that starts
-slowly, is for `wait change`: it ends once the picture has changed since it began and then stayed the
-same for 300 ms. If the change could come before it begins, take a `screenshot` first
-and use `wait differ before.png --still 300ms`. Both print where, too.
+slowly, is for `wait change`: it ends once the picture has changed since it began and
+then stayed the same for 300 ms. Directly behind an input, that is what the input itself
+does, such as close a dialog. So let `--wait` see that first, and compare with its
+picture, which also misses nothing between the two commands:
+
+```sh
+./benchside key enter --wait 300ms --save before.png
+./benchside wait differ before.png --still 300ms
+```
+
+Both print where, too. If the window can be there before the first of them ends, wait
+for something in it, with `wait text` or `wait match`.
 
 Without a signal from the target, as while it restarts or sleeps, `screenshot` is an
 error, and a `wait` goes on until there is one. `key space --wait 300ms` behind a target
