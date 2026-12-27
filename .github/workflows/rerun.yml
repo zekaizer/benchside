@@ -1,0 +1,36 @@
+# Starts the jobs of `release` again that GitHub cancelled because it had no runner
+# for them in 15 minutes. That happens to those with macOS. If anything else failed
+# too, the run stays as it is.
+name: rerun
+
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  rerun:
+    # A run that somebody cancels ends as `cancelled`, not as `failure`.
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Start the jobs without a runner again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          only_runners=$(gh api "repos/$GH_REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")
+                  | .conclusion == "cancelled" and (.runner_name // "") == ""] | all')
+          if [ "$only_runners" = true ]; then
+            gh run rerun "$RUN" --failed
+          else
+            echo "A job failed for another reason: not started again."
+          fi

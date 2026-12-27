@@ -71,6 +71,10 @@ After a push to `main` that changes more than documents, or started by hand, the
 workflow only tests and builds. The archives are then in the run, under Artifacts,
 with the first seven digits of the commit in place of the version.
 
+GitHub cancels a job when it has no runner for it in 15 minutes, which happens with
+macOS. The workflow [rerun](../.github/workflows/rerun.yml) then starts that job
+again, twice at most. It leaves a run alone in which anything else failed.
+
 The workflow names the version of Rust, in `RUST`, and the commit of each action, so
 that a release does not change with them. Raise them there.
 
